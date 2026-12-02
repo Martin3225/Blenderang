@@ -68,6 +68,23 @@ bpy.utils.register_class(BB_PT_probe)
 bpy.utils.register_class(BB_PT_probe_detail)
 
 
+# What the loading overlay drew during each build; Godot's startup Python opens
+# the scene only after this script ran.
+overlay = []
+_draw_loading = blenderang._draw_loading
+
+
+def _record_overlay():
+    _draw_loading()
+    if blenderang._LOADING["text"] and (not overlay or overlay[-1] != blenderang._LOADING["text"]):
+        overlay.append(blenderang._LOADING["text"])
+
+
+blenderang._draw_loading = _record_overlay
+# The startup Python ran before this script and turned the splash off.
+prefs_before = (bpy.context.preferences.view.show_splash, bpy.context.preferences.is_dirty)
+
+
 def view3d():
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
@@ -102,6 +119,14 @@ def panel_drew(mode: str) -> tuple[bool, str]:
 # files. Each returns the pause before the next step.
 
 def step_scene_opened():
+    record("the build's phases are drawn over the 3D view while it runs",
+           any("Loading the level" in text for text in overlay) and any("Placing models" in text for text in overlay),
+           str(overlay))
+    prefs = bpy.context.preferences
+    record("the splash is off while opening, then back in unchanged preferences",
+           prefs_before[0] is False and prefs.view.show_splash and not prefs.is_dirty,
+           "before %s, after %s" % (prefs_before, (prefs.view.show_splash, prefs.is_dirty)))
+    overlay.clear()
     scene = bpy.context.scene
     record("Godot's startup Python builds the scene in the window",
            scene.get(bridge.S_SCENE) == "res://fixtures/scenes/basic.tscn" and scene.name == "basic", scene.name)
@@ -157,6 +182,8 @@ seen = {}   # view-space positions in the scene before Edit
 def step_in_edit():
     record("the model's source opened", bpy.data.filepath.endswith("tower.blend"), bpy.data.filepath)
     record("context surrounds the model", bridge.context_collection() is not None)
+    record("building the surroundings is drawn over the 3D view",
+           any("Placing models" in text for text in overlay), str(overlay))
     _, area = view3d()
     region_3d = area.spaces.active.region_3d
     building = region_3d.view_matrix @ bpy.data.objects["Building"].matrix_world.translation

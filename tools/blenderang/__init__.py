@@ -14,7 +14,8 @@ Three modes:
 
 from __future__ import annotations
 
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 import json
 import os
 import secrets
@@ -22,10 +23,13 @@ import textwrap
 import time
 import traceback
 
+import blf
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
+import gpu
+from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix
 
 from . import bridge
@@ -47,13 +51,15 @@ _RELOAD_INTERVAL = 0.25
 
 def _open_scene(manifest: str) -> None:
     try:
-        bpy.ops.wm.read_homefile(use_empty=True)
-        # After read_homefile the new scene is in the window; from a timer or a
-        # handler bpy.context wouldn't point to the 3D view (see bridge.ui_context).
-        with bpy.context.temp_override(**bridge.ui_context()):
-            scene = bpy.context.scene
-            bridge.build(scene, manifest)
-            scene.name = os.path.splitext(os.path.basename(scene[bridge.S_SCENE]))[0]
+        with _loading():
+            bridge.report_progress("Opening the scene")
+            bpy.ops.wm.read_homefile(use_empty=True)
+            # After read_homefile the new scene is in the window; from a timer or a
+            # handler bpy.context wouldn't point to the 3D view (see bridge.ui_context).
+            with bpy.context.temp_override(**bridge.ui_context()):
+                scene = bpy.context.scene
+                bridge.build(scene, manifest)
+                scene.name = os.path.splitext(os.path.basename(scene[bridge.S_SCENE]))[0]
     except Exception as error:   # noqa: BLE001 — any failure must reach the user, not only the console
         _OPEN_ERROR["message"] = _open_failure(manifest, error)
         if not bpy.app.background:
@@ -62,6 +68,69 @@ def _open_scene(manifest: str) -> None:
             bpy.app.timers.register(_show_panel, first_interval=0.1)
         raise bridge.BridgeError(_OPEN_ERROR["message"]) from error
     _frame_models()
+
+
+# The phase of a scene build shown over the 3D view. The build runs in one go and
+# Blender doesn't redraw meanwhile; without this the window would stay frozen
+# on whatever it showed before.
+_LOADING = {"text": "", "fraction": -1.0}
+
+
+@contextmanager
+def _loading() -> Iterator[None]:
+    """Shows the phases the build reports (``bridge.report_progress``) over the 3D view."""
+    if bpy.app.background or bpy.context.window_manager is None:
+        yield
+        return
+    handler = bpy.types.SpaceView3D.draw_handler_add(_draw_loading, (), "WINDOW", "POST_PIXEL")
+    try:
+        with bridge.progress_to(_show_loading):
+            yield
+    finally:
+        bpy.types.SpaceView3D.draw_handler_remove(handler, "WINDOW")
+        _LOADING.update(text="", fraction=-1.0)
+
+
+def _show_loading(phase: str, done: int, total: int) -> None:
+    _LOADING.update(text="Blenderang: %s%s…" % (phase, " %d/%d" % (done, total) if total else ""),
+                    fraction=done / total if total else -1.0)
+    context = bridge.ui_context()
+    if "area" not in context:
+        return
+    # The documented way to draw now; bridge.report_progress calls this a few times a second at most.
+    with suppress(RuntimeError), bpy.context.temp_override(**context):
+        bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=1)
+
+
+def _draw_loading() -> None:
+    region = bpy.context.region
+    text = _LOADING["text"]
+    if region is None or not text:
+        return
+    scale = bpy.context.preferences.system.ui_scale
+    blf.size(0, 16 * scale)
+    width, height = blf.dimensions(0, text)
+    pad, bar = 14 * scale, 6 * scale
+    inner = max(width, 280 * scale)
+    box_w, box_h = inner + 2 * pad, height + bar + 3 * pad
+    x, y = (region.width - box_w) / 2, (region.height - box_h) / 2
+    gpu.state.blend_set("ALPHA")
+    _rect(x, y, box_w, box_h, (0.09, 0.09, 0.09, 0.9))
+    _rect(x + pad, y + pad, inner, bar, (0.3, 0.3, 0.3, 1.0))
+    if _LOADING["fraction"] >= 0:
+        _rect(x + pad, y + pad, inner * _LOADING["fraction"], bar, (0.28, 0.55, 0.95, 1.0))
+    blf.color(0, 1.0, 1.0, 1.0, 1.0)
+    blf.position(0, x + pad, y + bar + 2 * pad, 0)
+    blf.draw(0, text)
+    gpu.state.blend_set("NONE")
+
+
+def _rect(x: float, y: float, width: float, height: float, color: tuple[float, float, float, float]) -> None:
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    batch = batch_for_shader(shader, "TRIS", {"pos": ((x, y), (x + width, y), (x + width, y + height), (x, y + height))},
+                             indices=((0, 1, 2), (2, 3, 0)))
+    shader.uniform_float("color", color)
+    batch.draw(shader)
 
 
 def _open_failure(manifest: str, error: Exception) -> str:
@@ -142,13 +211,11 @@ class BB_OT_open_from_godot(bpy.types.Operator):
     status: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        bridge.track_progress(self.status)
         try:
-            _open_scene(self.filepath)
+            with bridge.progress_to(bridge.status_writer(self.status) if self.status else None):
+                _open_scene(self.filepath)
         except bridge.BridgeError as error:
             return _report(self, error)
-        finally:
-            bridge.track_progress("")
         return {"FINISHED"}
 
 
@@ -1088,11 +1155,11 @@ def _on_load_post(_: object) -> None:
         _load_cutscene_context(scene, root, collection)
         return
     if session is not None and session.get("scene"):
-        with bpy.context.temp_override(**bridge.ui_context()):
-            bridge.build_context(session)
         view = bridge.take_edit_view()
         if view is not None:
             _restore_view(view)
+        with _loading(), bpy.context.temp_override(**bridge.ui_context()):
+            bridge.build_context(session)
 
 
 @persistent

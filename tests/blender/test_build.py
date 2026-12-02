@@ -499,11 +499,14 @@ class OpenFailureTest(BridgeCase):
         publish = bridge.write_status
         self.addCleanup(setattr, bridge, "write_status", publish)
         bridge.write_status = lambda target, status: (written.append(dict(status)), publish(target, status))
+        prefs = bpy.context.preferences
+        before = (prefs.view.show_splash, prefs.is_dirty)
         exec(self.startup_python(), {})
+        self.assertEqual((prefs.view.show_splash, prefs.is_dirty), before, "the splash setting is put back")
         models = sum(1 for entry in self.read_manifest()["nodes"] if entry.get("owner") == "blender")
         phases = [status["phase"] for status in written]
-        self.assertEqual(phases[0], "Loading the level")
-        self.assertEqual({(s["phase"], s["total"]) for s in written[1:]}, {("Placing models", models)})
+        self.assertEqual(phases[:2], ["Opening the scene", "Loading the level"])
+        self.assertEqual({(s["phase"], s["total"]) for s in written[2:]}, {("Placing models", models)})
         self.assertEqual(self.read_status(), {"state": "done", "phase": ""})
         self.assertFalse([name for name in os.listdir(os.path.dirname(path)) if name.endswith(".tmp")])
         bpy.ops.bb.open_from_godot(filepath=self.manifest_path())

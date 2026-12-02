@@ -16,8 +16,8 @@ import os
 import struct
 import tempfile
 import time
-from collections.abc import Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import bpy
@@ -171,27 +171,44 @@ def stored_manifest_path(scene: bpy.types.Scene) -> str:
 
 # ----------------------------------------------------------------- progress
 
-# How far opening from Godot got, for its indicator (BBLaunchProgress): a status
-# file Godot names on launch. The startup Python writes the start, the end and
-# errors; the build writes the phases between. Writes are throttled.
-_PROGRESS = {"path": "", "phase": "", "written": 0.0}
+# How far a scene build got. Listeners show it: Godot's indicator through a
+# status file (BBLaunchProgress; ``status_writer``) and Blender's overlay over
+# the 3D view. Throttled, since the overlay forces a redraw each time.
+ProgressListener = Callable[[str, int, int], None]
+_PROGRESS: dict[str, Any] = {"listeners": [], "phase": "", "reported": 0.0}
 _PROGRESS_INTERVAL = 0.25
 
 
-def track_progress(path: str) -> None:
-    """Report the phases of the opening to ``path``; empty stops reporting."""
-    _PROGRESS.update(path=path, phase="", written=0.0)
+@contextmanager
+def progress_to(listener: ProgressListener | None) -> Iterator[None]:
+    """Within the block, ``report_progress`` passes the phases to
+    ``listener(phase, done, total)``; None reports nowhere."""
+    if listener is None:
+        yield
+        return
+    _PROGRESS["listeners"].append(listener)
+    _PROGRESS.update(phase="", reported=0.0)
+    try:
+        yield
+    finally:
+        _PROGRESS["listeners"].remove(listener)
 
 
 def report_progress(phase: str, done: int = 0, total: int = 0) -> None:
-    path = _PROGRESS["path"]
-    if not path:
+    if not _PROGRESS["listeners"]:
         return
     now = time.monotonic()
-    if phase == _PROGRESS["phase"] and done < total and now - _PROGRESS["written"] < _PROGRESS_INTERVAL:
+    if phase == _PROGRESS["phase"] and done < total and now - _PROGRESS["reported"] < _PROGRESS_INTERVAL:
         return
-    _PROGRESS.update(phase=phase, written=now)
-    write_status(path, {"state": "running", "phase": phase, "done": done, "total": total})
+    _PROGRESS.update(phase=phase, reported=now)
+    for listener in _PROGRESS["listeners"]:
+        listener(phase, done, total)
+
+
+def status_writer(path: str) -> ProgressListener:
+    """A listener publishing the phases to Godot's status file at ``path``."""
+    return lambda phase, done, total: write_status(
+        path, {"state": "running", "phase": phase, "done": done, "total": total})
 
 
 def write_status(path: str, status: dict[str, Any]) -> None:
@@ -1699,6 +1716,7 @@ def build_context(session: dict[str, Any]) -> int:
     edited = session_collection(session)
 
     context = new_context_collection(bpy.context.scene)
+    report_progress("Loading the level")
     built, geometry = import_context(root, manifest, context, to_local)
     for entry in units:
         # The glTF snapshot can predate moves we sent just before Edit.
@@ -1707,7 +1725,8 @@ def build_context(session: dict[str, Any]) -> int:
         lock(obj)
         context.objects.link(obj)
         built += 1
-    for entry in assets:
+    for index, entry in enumerate(assets):
+        report_progress("Placing models", index, len(assets))
         if entry is focus:
             continue
         if entry.get("src") == session.get("asset") and edited is not None:

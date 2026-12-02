@@ -47,9 +47,16 @@ static func source_expression(source_abs: String, asset: String, root_abs: Strin
 ##
 ## The start, the end and a failure go to [param status] here, so Godot hears
 ## about them even without the extension; the extension reports the phases between.
+##
+## Blender shows its splash (recent files) after this runs, and would leave it
+## frozen over the window while the scene builds. It's turned off in the user's
+## preferences only until the call, then put back as it was, unsaved.
 static func _deferred_call(call: String, status: String) -> String:
 	return "\n".join([
 		"import bpy",
+		"_bb_prefs = bpy.context.preferences",
+		"_bb_splash = (_bb_prefs.view.show_splash, _bb_prefs.is_dirty)",
+		"_bb_prefs.view.show_splash = False",
 		"_bb_status_path = %s" % JSON.stringify(status),
 		"def _bb_status(state, phase=''):",
 		"    if not _bb_status_path:",
@@ -81,6 +88,7 @@ static func _deferred_call(call: String, status: String) -> String:
 		"    with bpy.context.temp_override(window=wm.windows[0]):",
 		"        wm.popup_menu(draw, title='Blenderang: opening from Godot failed', icon='ERROR')",
 		"def _bb_open():",
+		"    _bb_prefs.view.show_splash, _bb_prefs.is_dirty = _bb_splash",
 		"    try:",
 		"        " + call,
 		"    except Exception as error:",
