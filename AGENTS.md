@@ -1,13 +1,19 @@
 # AGENTS.md
 
+## Workflow
+
+- Commit finished, test-verified work yourself without asking: one logical change per
+  commit, imperative English subject. Pushing still needs the user's go-ahead.
+- The only remote is `github`.
+
 ## Release
 
 1. Bump the version in both `addons/blenderang/plugin.cfg` and
    `tools/blenderang/blender_manifest.toml` (they must match).
 2. `python tests/run_tests.py --release` must pass (a skip fails it); CI doesn't run
    tests (needs Godot + Blender).
-3. Commit, then `git tag vX.Y.Z` and push branch + tag to **both** remotes:
-   `github` (public, triggers `.github/workflows/release.yml`) and `origin` (private Gitea mirror).
+3. Commit, then `git tag vX.Y.Z` and push branch + tag to `github` (triggers
+   `.github/workflows/release.yml`).
 4. The workflow builds `blenderang-godot-X.Y.Z.zip` and `blenderang-blender-X.Y.Z.zip`
    (`tools/build_release.py`) and attaches them to the GitHub release; it fails on a
    tag/version mismatch. v0.1.0 predates this: its Blender zip is `blenderang-0.1.0.zip`.
