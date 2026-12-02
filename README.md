@@ -136,10 +136,11 @@ A five-minute tour: move a prop, then edit its model.
    *Transform* and *View*).
    You can also right-click the scene tab, or a `.tscn` in the FileSystem
    dock, and choose **Open in Blender**.
-3. Blender opens and builds the scene by itself. Until it's done, Godot's top
-   bar shows how far it got (*Loading the level*, *Placing models 12/40*); a
-   second click meanwhile doesn't start another Blender. Then press `N` in
-   Blender and open the **Blenderang** tab.
+3. Blender opens and builds the scene by itself. While Blender starts, a panel
+   in the middle of the Godot editor shows it; while the scene builds, Blender
+   shows how far it got (*Loading the level*, *Placing models 12/40*) instead of
+   its splash screen. A second click meanwhile doesn't start another Blender.
+   Then press `N` in Blender and open the **Blenderang** tab.
 4. Move, rotate or duplicate (`Shift+D`) a few models.
 5. Click **Send to Godot**.
 6. Switch back to Godot. The scene updates within a second. Don't like it?
@@ -490,7 +491,7 @@ Shared files never contain paths that exist only on your disk. You can commit
 | problem | fix |
 |---|---|
 | Clicking **Blender** does nothing | Check the Blender path in Editor Settings. |
-| Blender opens without the scene | Godot's top bar, a popup and the *Blenderang* sidebar tab in Blender say why (missing or broken manifest, extension not enabled or older than the Godot plugin). |
+| Blender opens without the scene | The progress panel in Godot, a popup and the *Blenderang* sidebar tab in Blender say why (missing or broken manifest, extension not enabled or older than the Godot plugin). |
 | A model shows as an empty axis | Its `.glb` failed to load. The panel lists the error in red. |
 | My edits didn't come back to Godot | Only nodes with `bb_id` are updated, and units only move. Check that the node is marked. |
 | A Blender change was skipped with a *conflict* warning | Godot changed the same node since the last send (moved or deleted it); Godot's version wins. Godot-only edits are never reverted by a send. |

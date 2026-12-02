@@ -461,41 +461,52 @@ func _manifest_summary(path: String) -> Dictionary:
 	return {"models": models, "ids": ids, "tiers": tiers, "terrain": terrain, "terrain_mesh": names.has("TerrainMesh"), "context": names}
 
 
-## The indicator in the top bar follows what Blender reports in the status file.
+## The progress panel follows what Blender reports in the status file.
 func _check_progress(bridge: EditorPlugin) -> void:
 	var progress: BBLaunchProgress = bridge.get("_progress")
-	var label: Label = progress.get("_label")
+	var state: Label = progress.get("_state")
 	var bar: ProgressBar = progress.get("_bar")
+	var button: Button = progress.get("_button")
 	await get_tree().create_timer(0.5).timeout
 	_record("Blender exiting before it opened the scene is reported",
-		progress.visible and not bar.visible and label.text.contains("closed before"), label.text)
+		progress.visible and not bar.visible and state.text.contains("closed before"), state.text)
 
 	# A child process stands in for a Blender that keeps running.
 	var blender: int = _sleeper()
 	var status: String = BBLaunchProgress.new_status_path()
 	progress.track(blender, status, "basic.tscn")
-	_record("the indicator shows right after launching", progress.visible and label.text.contains("Starting Blender"), label.text)
+	_record("the panel shows right after launching", progress.visible and bar.visible and state.text.contains("Starting Blender"), state.text)
+	await get_tree().process_frame
+	var panel: Rect2 = progress.get("_panel").get_global_rect()
+	var editor: Rect2 = EditorInterface.get_base_control().get_global_rect()
+	_record("the panel is in the middle of the editor, like Godot's own progress dialog",
+		panel.get_center().distance_to(editor.get_center()) < 2.0 and panel.size.x >= 500.0 * EditorInterface.get_editor_scale(),
+		"panel %s, editor %s" % [panel, editor])
+
+	button.pressed.emit()
 	bridge.get("_toolbar_button").pressed.emit()
 	await get_tree().create_timer(0.5).timeout
 	var record: String = OS.get_environment("BB_TEST_OUT").path_join("fake_blender_args.txt")
-	_record("another click while Blender is opening doesn't start a second one", not FileAccess.file_exists(record), "")
+	_record("another click while Blender is opening shows the hidden panel instead of a second Blender",
+		not FileAccess.file_exists(record) and progress.visible, "")
 
 	BBManifest.store(status, JSON.stringify({"state": "running", "phase": "Placing models", "done": 3, "total": 12}))
 	await get_tree().create_timer(0.5).timeout
-	_record("the indicator shows Blender's phase and count",
-		label.text.contains("Placing models 3/12") and not bar.indeterminate and is_equal_approx(bar.value, 3), label.text)
+	_record("the panel shows Blender's phase and count",
+		state.text.contains("Placing models 3/12") and not bar.indeterminate and is_equal_approx(bar.value, 3), state.text)
 	BBManifest.store(status, JSON.stringify({"state": "done", "phase": ""}))
 	await get_tree().create_timer(0.5).timeout
-	_record("the indicator goes away once the scene is open, with its file",
-		not progress.visible and not FileAccess.file_exists(status), label.text)
+	_record("the panel goes away once the scene is open, with its file",
+		not progress.visible and not FileAccess.file_exists(status), state.text)
 
 	status = BBLaunchProgress.new_status_path()
 	progress.track(blender, status, "basic.tscn")
+	button.pressed.emit()
 	BBManifest.store(status, JSON.stringify({"state": "error", "phase": "manifest does not exist: x.json"}))
 	await get_tree().create_timer(0.5).timeout
-	_record("an error from Blender stays in the indicator",
-		progress.visible and label.text.contains("manifest does not exist") and not progress.is_busy(), label.text)
-	progress.call("_stop")
+	_record("an error from Blender shows the hidden panel again and stays",
+		progress.visible and state.text.contains("manifest does not exist") and not progress.is_busy(), state.text)
+	button.pressed.emit()
 	OS.kill(blender)
 
 

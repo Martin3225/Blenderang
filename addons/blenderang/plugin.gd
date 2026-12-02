@@ -66,7 +66,7 @@ func _enter_tree() -> void:
 
 	BBLaunchProgress.remove_leftovers()
 	_progress = BBLaunchProgress.new()
-	add_control_to_container(CONTAINER_TOOLBAR, _progress)
+	EditorInterface.get_base_control().add_child(_progress)
 
 	for slot: int in [
 		EditorContextMenuPlugin.CONTEXT_SLOT_SCENE_TABS,
@@ -98,7 +98,6 @@ func _exit_tree() -> void:
 	remove_control_from_container(CONTAINER_SPATIAL_EDITOR_MENU, _toolbar_button)
 	_toolbar_button.queue_free()
 	_toolbar_button = null
-	remove_control_from_container(CONTAINER_TOOLBAR, _progress)
 	_progress.queue_free()
 	_progress = null
 	for menu: EditorContextMenuPlugin in _context_menus:
@@ -150,23 +149,26 @@ func open_source_in_blender(asset: String) -> void:
 	if _blender_busy():
 		return
 	var source: String = BBPaths.absolute_source(stored)
-	var status: String = BBLaunchProgress.new_status_path()
-	var pid: int = BBLauncher.launch_source(source, asset, status)
-	if pid > 0:
-		print("Blenderang: launching Blender with %s." % source)
-		_track(pid, status, source.get_file())
+	_launch(source.get_file(), func(status: String) -> int: return BBLauncher.launch_source(source, asset, status))
 
 
-## A second click while Blender is still starting would open a second Blender.
+## A second click while Blender is still starting would open a second Blender;
+## the progress shows up again instead.
 func _blender_busy() -> bool:
 	if not _progress.is_busy():
 		return false
 	push_warning("Blenderang: Blender is still opening %s." % _progress.what())
+	_progress.show()
 	return true
 
 
-func _track(pid: int, status: String, what: String) -> void:
-	if not status.is_empty():
+## Starts Blender with [param start] (takes the status file to report to, returns
+## the process id) and follows the opening of [param what].
+func _launch(what: String, start: Callable) -> void:
+	var status: String = BBLaunchProgress.new_status_path()
+	var pid: int = start.call(status)
+	if pid > 0:
+		print("Blenderang: launching Blender with %s." % what)
 		_progress.track(pid, status, what)
 
 
@@ -214,12 +216,8 @@ func _open_in_blender(root: Node) -> void:
 	if not error.is_empty():
 		push_warning("Blenderang: %s" % error)
 		return
-	var path: String = BBManifest.manifest_path(root)
-	var status: String = BBLaunchProgress.new_status_path()
-	var pid: int = BBLauncher.launch(ProjectSettings.globalize_path(path), status)
-	if pid > 0:
-		print("Blenderang: launching Blender with scene %s." % root.scene_file_path.get_file())
-		_track(pid, status, root.scene_file_path.get_file())
+	var manifest: String = ProjectSettings.globalize_path(BBManifest.manifest_path(root))
+	_launch(root.scene_file_path.get_file(), func(status: String) -> int: return BBLauncher.launch(manifest, status))
 
 
 ## Refreshes both the manifest and the baseline without starting Blender.
