@@ -9,12 +9,14 @@ extends SceneTree
 ##     InRotated   instance under a transformed parent (marked)
 ##     Detached    instance with top_level (marked, transform is global)
 ##   Player        .tscn instance — gameplay, NOT marked
-##   Building      StaticBody3D with a mesh, collision and nested Decoration
-##                 (a nested instance under a body is NOT marked)
+##   Building      move-only StaticBody3D with a mesh, collision and art part
+##   House         move-only .tscn instance with its own mesh and two art parts
 ##   Character     rigged .glb (marked)
 ##     Helmet      art instance as a child of the model (gear on an armature; marked)
 ##     Socket      Marker3D under the model — context
 ##   Spawn, Sun    Marker3D and a light — context only
+##   Camera        Camera3D — context, a cutscene target
+##   Cutscenes     AnimationPlayer for cutscenes made in Blender
 ##   Logic/Floating  Node3D under a plain Node — context with a mesh
 ## second.tscn — a small second scene for opening from the context menu
 ## terrain.tscn — Terrain3D under an offset NavigationRegion3D (top_level)
@@ -30,6 +32,7 @@ func _initialize() -> void:
 func _generate() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(SCENES))
 	_save(_player(), SCENES + "player.tscn")
+	_save(_house(), SCENES + "house.tscn")
 	_save(_basic(), SCENES + "basic.tscn")
 	_save(_second(), SCENES + "second.tscn")
 	if ClassDB.class_exists("Terrain3D"):
@@ -76,6 +79,23 @@ func _player() -> Node:
 	return root
 
 
+func _house() -> Node:
+	var root: StaticBody3D = StaticBody3D.new()
+	root.name = "House"
+	var shape: CollisionShape3D = _add(root, CollisionShape3D.new(), root, "Shape")
+	var box_shape: BoxShape3D = BoxShape3D.new()
+	box_shape.size = Vector3(6, 3, 6)
+	shape.shape = box_shape
+	shape.position = Vector3(0, 1.5, 0)
+	var floor_mesh: MeshInstance3D = _add(root, MeshInstance3D.new(), root, "Floor")
+	var box: BoxMesh = BoxMesh.new()
+	box.size = Vector3(6, 0.2, 6)
+	floor_mesh.mesh = box
+	_instance(root, root, "barrel.fbx", "Keg", Vector3(1, 0, 1))
+	_instance(root, root, "tower.glb", "Chimney", Vector3(0, 2, 0))
+	return root
+
+
 func _basic() -> Node:
 	var root: Node3D = Node3D.new()
 	root.name = "Basic"
@@ -111,6 +131,11 @@ func _basic() -> Node:
 	shape.position = Vector3(0, 1.5, 0)
 	_instance(building, root, "crate.glb", "Decoration", Vector3(0, 3, 0))
 
+	var house: Node3D = (load(SCENES + "house.tscn") as PackedScene).instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
+	_add(root, house, root, "House")
+	house.position = Vector3(8, 0, 8)
+	house.rotation_degrees.y = 90
+
 	var character: Node3D = _instance(root, root, "rig.glb", "Character", Vector3(5, 0, -2))
 	# Like gear on armature_f: art instances added in the scene as children of the model.
 	_instance(character, root, "crate.glb", "Helmet", Vector3(0, 1.8, 0))
@@ -121,6 +146,11 @@ func _basic() -> Node:
 	spawn.position = Vector3(1, 0, 1)
 	var sun: DirectionalLight3D = _add(root, DirectionalLight3D.new(), root, "Sun")
 	sun.rotation_degrees = Vector3(-45, 30, 0)
+	var camera: Camera3D = _add(root, Camera3D.new(), root, "Camera")
+	camera.position = Vector3(0, 5, 10)
+	camera.fov = 60.0
+	# Plays cutscenes made in Blender; its root is the scene root (the default "..").
+	_add(root, AnimationPlayer.new(), root, "Cutscenes")
 
 	var logic: Node = _add(root, Node.new(), root, "Logic")
 	var floating: Node3D = _add(logic, Node3D.new(), root, "Floating")

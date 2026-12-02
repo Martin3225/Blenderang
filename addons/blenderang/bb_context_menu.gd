@@ -26,8 +26,6 @@ func _popup_menu(paths: PackedStringArray) -> void:
 	var model: String = _model_of(paths)
 	if model.is_empty():
 		return
-	# The models folder may have changed since the last look (git pull).
-	BBPaths.forget_models_index()
 	if not BBPaths.source_for(model).is_empty():
 		add_context_menu_item(SOURCE_LABEL, _on_source_pressed, BBIcons.blender())
 	add_context_menu_item(PICK_LABEL, _on_pick_pressed, BBIcons.blender())

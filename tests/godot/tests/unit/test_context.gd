@@ -26,12 +26,12 @@ func test_context_has_real_geometry_of_godot_nodes() -> void:
 	var root: Node = scene("basic")
 	mark_props(root)
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/basic.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	check(context != null, "context.glb loads")
 	if context == null:
 		done()
 		return
-	for name: String in ["Player", "Building", "Sphere"]:
+	for name: String in ["Player", "Building", "House", "Sphere"]:
 		var unit: Node = context.find_child(name, true, false)
 		check(unit != null and not _meshes(unit).is_empty(), "%s has a mesh" % name)
 	check(context.find_child("Helmet", true, false) == null, "a model's gear is a model in Blender, not context")
@@ -45,25 +45,87 @@ func test_context_has_unit_world_transform() -> void:
 	var root: Node = scene("basic")
 	mark_props(root)
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/basic.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	var building: Node3D = context.find_child("Building", true, false)
 	near(building.global_position, Vector3(-10, 0, -10), "pozice Building")
 	done()
 
 
-func test_context_excludes_blender_owned_geometry() -> void:
+func test_context_excludes_models_and_unit_parts() -> void:
 	clear_pipeline()
 	var root: Node = scene("basic")
 	mark_props(root)
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/basic.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	var crates: int = 0
 	for mesh: MeshInstance3D in _meshes(context):
 		if mesh.mesh != null and mesh.mesh.get_aabb().size.is_equal_approx(Vector3.ONE):
 			crates += 1
-	# Crate, InRotated and Detached are models in Blender; the context only has
-	# the unmarked Decoration on the Building's roof.
-	eq(crates, 1, "number of cubes in the context")
+	eq(crates, 0, "neither free-standing models nor parts are baked into context")
+	eq(_meshes(context.find_child("House", true, false)).size(), 1, "House context only contains the floor")
+	eq(_meshes(context.find_child("Building", true, false)).size(), 1, "Building context only contains its own box")
+	done()
+
+
+func test_context_keeps_level_attachment_inside_a_unit_part() -> void:
+	clear_pipeline()
+	var root: Node = scene("basic")
+	mark_props(root)
+	var part: Node = root.get_node("Building/Decoration")
+	var imported_mesh: MeshInstance3D = part.find_children("*", "MeshInstance3D", true, false).front() as MeshInstance3D
+	check(imported_mesh != null, "the part has internal geometry")
+	if imported_mesh == null:
+		done()
+		return
+	var attachment: MeshInstance3D = MeshInstance3D.new()
+	attachment.mesh = BoxMesh.new()
+	attachment.name = "LevelAttachment"
+	imported_mesh.add_child(attachment)
+	attachment.owner = root
+	attachment.position = Vector3(1, 2, 3)
+	var world: Vector3 = attachment.global_position
+	var path: String = BBManifest.write(root)
+	var context: Node = _load_context(BBContext.path_for(path))
+	var building: Node = context.find_child("Building", true, false)
+	eq(_meshes(building).size(), 2, "keeps the Building and level attachment, not the part's internal mesh")
+	var exported: MeshInstance3D = building.find_child("LevelAttachment", true, false) as MeshInstance3D
+	check(exported != null, "the level attachment is baked")
+	if exported != null:
+		near(exported.global_position, world, "attachment stays at its authored world position")
+	done()
+
+
+func test_context_labels_units_with_scene_paths_and_ids() -> void:
+	clear_pipeline()
+	var root: Node = scene("basic")
+	mark_props(root)
+	BBManifest.write(root)
+	var document: GLTFDocument = GLTFDocument.new()
+	var state: GLTFState = GLTFState.new()
+	var path: String = ProjectSettings.globalize_path(BBContext.path_for(BBManifest.manifest_path(root)))
+	eq(document.append_from_file(path, state), OK, "context glTF loads")
+	var extras: Dictionary = {}
+	for node: Dictionary in state.json.get("nodes", []):
+		var labels: Dictionary = node.get("extras", {})
+		if labels.has("bb_node"):
+			extras[labels["bb_node"]] = labels
+	eq(extras.get("Player"), {"bb_node": "Player"}, "Godot proxy")
+	eq(extras.get("Building"), {"bb_node": "Building", "bb_unit": "id_building"}, "inline Blender unit")
+	eq(extras.get("House"), {"bb_node": "House", "bb_unit": "id_house"}, "instanced Blender unit")
+	eq(extras.get("Logic/Floating/Sphere"), {"bb_node": "Logic/Floating/Sphere"}, "nested proxy uses its full path")
+	done()
+
+
+func test_nested_unit_geometry_is_not_copied_into_its_parent() -> void:
+	clear_pipeline()
+	var root: Node = scene("basic")
+	mark_props(root)
+	root.get_node("Building/Mesh").set_meta(BBOwnership.META_ID, "id_mesh")
+	BBManifest.write(root)
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
+	var building: Node = context.find_child("Building", true, false)
+	check(building != null and _meshes(building).is_empty(), "nested unit's mesh isn't in Building")
+	eq(_meshes(context).size(), 4, "only Player, the nested unit, House and Sphere have meshes")
 	done()
 
 
@@ -80,7 +142,7 @@ func test_terrain_is_baked_in_world_space() -> void:
 	near(origin_of(entry(manifest, "CrateOnHill")), Vector3(128, 20, 128), "box on the hill")
 
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/terrain.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	var meshes: Array[MeshInstance3D] = _meshes(context.find_child("Terrain3D", true, false))
 	check(meshes.size() == 1, "terrain is one mesh")
 	eq(_meshes(context).size(), 1, "no internal Terrain3D meshes (MouseQuad) or duplicates under Nav")
@@ -105,9 +167,24 @@ func test_terrain_under_unmarked_parent_is_kept() -> void:
 	var manifest: Dictionary = BBManifest.export_scene(root)
 	eq(entry(manifest, "Terrain3D").get("kind"), "terrain", "terrain has an entry")
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/terrain.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	eq(_meshes(context.find_child("Terrain3D", true, false)).size(), 1, "terrain in the context")
 	eq(_meshes(context).size(), 2, "terrain and box, nothing twice")
+	done()
+
+
+func test_terrain_is_baked_even_when_its_parent_is_a_unit() -> void:
+	if not ClassDB.class_exists("Terrain3D"):
+		skip("Terrain3D is not installed")
+		return
+	clear_pipeline()
+	var root: Node = await _terrain_root()
+	root.get_node("Nav").set_meta(BBOwnership.META_ID, "id_nav")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.write(root)))
+	var terrain: Node = context.find_child("Terrain3D", true, false) if context != null else null
+	check(terrain != null and _meshes(terrain).size() == 1, "the separate terrain entry produces one baked mesh")
+	if context != null:
+		eq(_meshes(context).size(), 1, "terrain isn't copied into its parent")
 	done()
 
 
@@ -130,7 +207,7 @@ func test_terrain_has_baked_material() -> void:
 	clear_pipeline()
 	var root: Node = await _terrain_root()
 	BBManifest.write(root)
-	var context: Node = _load_context("res://.pipeline/terrain.context.glb")
+	var context: Node = _load_context(BBContext.path_for(BBManifest.manifest_path(root)))
 	var meshes: Array[MeshInstance3D] = _meshes(context.find_child("Terrain3D", true, false))
 	check(meshes.size() == 1, "terrain in the context")
 	if meshes.size() == 1:
@@ -148,7 +225,8 @@ func test_terrain_colors_follow_painting() -> void:
 	clear_pipeline()
 	var root: Node = await _terrain_root()
 	BBManifest.write(root)
-	var image: Image = Image.load_from_file(ProjectSettings.globalize_path("res://.pipeline/terrain.terrain.png"))
+	var cache: String = BBManifest.manifest_path(root).get_basename() + ".terrain.png"
+	var image: Image = Image.load_from_file(ProjectSettings.globalize_path(cache))
 	check(image != null, "the baked texture is in the cache")
 	if image == null:
 		done()

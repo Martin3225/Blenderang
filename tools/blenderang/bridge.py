@@ -10,8 +10,14 @@ builds it from the manifest every time, so it can't drift out of sync with Godot
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import struct
+import tempfile
+import time
+from collections.abc import Iterable
+from contextlib import suppress
 from typing import Any
 
 import bpy
@@ -25,6 +31,20 @@ P_TIER = "bb_tier"
 P_PARENT = "bb_parent"
 P_SRC_BLEND = "bb_src_blend"
 P_PREVIEW = "bb_preview"
+P_KIND = "bb_kind"
+P_UNIT = "bb_unit"
+P_TYPE = "bb_type"
+_P_TOP_LEVEL = "bb_top_level"
+_P_ORIGINAL_XFORM = "bb_original_xform"
+_P_BUILT_XFORM = "bb_built_xform"
+_P_CONTEXT_OBJECT = "bb_context_object"
+
+_C_UNIT_GEOMETRY = "bb_unit_geometry"
+# A collection with only the objects of a source collection that its asset's .glb
+# contains (``asset_view``); not in the scene, never saved.
+_C_ASSET_VIEW = "bb_asset_view"
+_S_UNITS = "bb_units"
+_S_PARTS = "bb_parts"
 
 # On a collection in a source .blend, all shared with the team:
 # C_ASSET: the asset its glTF exporter writes, as a ``res://`` path. The exporter's
@@ -39,8 +59,9 @@ C_ASSET = "bb_asset"
 C_PROJECT = "bb_project"
 C_AUTO = "bb_auto_export"
 C_UID = "bb_uid"
+C_CUTSCENE = "bb_cutscene_scene"
 
-S_MANIFEST = "bb_manifest"
+S_SCENE = "bb_godot_scene"
 S_ROOT = "bb_project_root"
 S_WARNINGS = "bb_warnings"
 
@@ -94,19 +115,46 @@ def load_manifest(path: str) -> dict[str, Any]:
         raise BridgeError("manifest does not exist: %s" % path)
     with open(path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
-    if data.get("format") != 1:
-        raise BridgeError("unknown manifest version: %r" % data.get("format"))
+    version = data.get("format") if isinstance(data, dict) else None
+    if version != 2:
+        raise BridgeError("unknown manifest version: %r; update the Godot plugin and Blender extension together"
+                          % version)
+    level = data.get("scene")
+    if not isinstance(level, str) or not level.startswith("res://") or level == "res://":
+        raise BridgeError("manifest has no Godot scene path: %s" % path)
+    if (data.get("coord_system") != "godot_y_up" or not isinstance(data.get("root_name"), str)
+            or not isinstance(data.get("nodes"), list)):
+        raise BridgeError("invalid manifest envelope: %s" % path)
     return data
 
 
 def save_manifest(path: str, data: dict[str, Any]) -> None:
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent="\t", ensure_ascii=False)
-        handle.write("\n")
+    # Godot can poll at any point; publish only a complete document.
+    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(os.path.abspath(path)),
+                                            prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                                            delete=False)
+    try:
+        with temporary as handle:
+            json.dump(data, handle, indent="\t", ensure_ascii=False)
+            handle.write("\n")
+        os.replace(temporary.name, path)
+    except BaseException:
+        os.unlink(temporary.name)
+        raise
+
+
+def scene_key(scene: str) -> str:
+    """The basename disambiguated by the full Godot resource path (BBManifest)."""
+    stem = os.path.splitext(os.path.basename(scene))[0]
+    return stem + "-" + hashlib.md5(scene.encode("utf-8")).hexdigest()[:8]
+
+
+def manifest_path_for(root: str, scene: str) -> str:
+    return os.path.abspath(os.path.join(root, ".pipeline", scene_key(scene) + ".json"))
 
 
 def project_root_for(manifest_path: str) -> str:
-    """The manifest lives in ``<root>/.pipeline/<scene>.json``."""
+    """The manifest lives in ``<root>/.pipeline/<scene key>.json``."""
     pipeline = os.path.dirname(os.path.abspath(manifest_path))
     if os.path.basename(pipeline) != ".pipeline":
         raise BridgeError("the manifest must be in the .pipeline folder, it is in %s" % pipeline)
@@ -114,10 +162,52 @@ def project_root_for(manifest_path: str) -> str:
 
 
 def stored_manifest_path(scene: bpy.types.Scene) -> str:
-    path = scene.get(S_MANIFEST, "")
-    if not path:
+    level = scene.get(S_SCENE, "")
+    root = scene.get(S_ROOT, "")
+    if not level or not root:
         raise BridgeError("this scene has no manifest loaded")
-    return path
+    return manifest_path_for(root, level)
+
+
+# ----------------------------------------------------------------- progress
+
+# How far opening from Godot got, for its indicator (BBLaunchProgress): a status
+# file Godot names on launch. The startup Python writes the start, the end and
+# errors; the build writes the phases between. Writes are throttled.
+_PROGRESS = {"path": "", "phase": "", "written": 0.0}
+_PROGRESS_INTERVAL = 0.25
+
+
+def track_progress(path: str) -> None:
+    """Report the phases of the opening to ``path``; empty stops reporting."""
+    _PROGRESS.update(path=path, phase="", written=0.0)
+
+
+def report_progress(phase: str, done: int = 0, total: int = 0) -> None:
+    path = _PROGRESS["path"]
+    if not path:
+        return
+    now = time.monotonic()
+    if phase == _PROGRESS["phase"] and done < total and now - _PROGRESS["written"] < _PROGRESS_INTERVAL:
+        return
+    _PROGRESS.update(phase=phase, written=now)
+    write_status(path, {"state": "running", "phase": phase, "done": done, "total": total})
+
+
+def write_status(path: str, status: dict[str, Any]) -> None:
+    """Publishes ``status`` atomically. On Windows the rename fails while Godot
+    reads the file; it's retried briefly, then skipped (the next one gets through)."""
+    temporary = "%s.%d.tmp" % (path, os.getpid())
+    for _ in range(10):
+        try:
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(status, handle)
+            os.replace(temporary, path)
+            return
+        except OSError:
+            time.sleep(0.02)
+    with suppress(OSError):
+        os.remove(temporary)
 
 
 # ------------------------------------------------------------------ context
@@ -165,7 +255,8 @@ def _same_file(left: str, right: str) -> bool:
 
 
 def _link_library_collection(blend_path: str, asset_src: str, root: str) -> bpy.types.Collection:
-    """Links the collection that exports the asset from the source .blend.
+    """Links the collection that exports the asset from the source .blend and
+    returns what instances of the asset show (``asset_view``).
 
     All collections of the file are linked once (the exporter is needed to tell
     which one is the asset); repeated calls reuse them.
@@ -181,7 +272,60 @@ def _link_library_collection(blend_path: str, asset_src: str, root: str) -> bpy.
     chosen = model_collection(linked, asset_src, root)
     if chosen is None:
         raise BridgeError("could not link a collection from %s" % blend_path)
-    return chosen
+    return asset_view(chosen, asset_src, root)
+
+
+def glb_node_names(path: str) -> set[str] | None:
+    """Names of the nodes in a .glb/.gltf (Blender's exporter names them after
+    the objects), or None when the file is missing or unreadable. Only the JSON
+    chunk is read."""
+    try:
+        with open(path, "rb") as handle:
+            if path.lower().endswith(".gltf"):
+                data = json.load(handle)
+            else:
+                magic, _version, _length = struct.unpack("<4sII", handle.read(12))
+                size, kind = struct.unpack("<I4s", handle.read(8))
+                if magic != b"glTF" or kind != b"JSON":
+                    return None
+                data = json.loads(handle.read(size))
+    except (OSError, ValueError, struct.error):
+        return None
+    nodes = data.get("nodes") if isinstance(data, dict) else None
+    if not isinstance(nodes, list):
+        return None
+    return {str(node["name"]) for node in nodes if isinstance(node, dict) and "name" in node}
+
+
+def asset_view(collection: bpy.types.Collection, asset_src: str, root: str) -> bpy.types.Collection:
+    """What instances of the asset show: the objects of its source collection
+    that its .glb contains, so the scene shows what Godot shows. A collection
+    often holds more than it exports (the exporter's *Limit to* visible objects,
+    a character kept next to its sword), and an instance would show it all.
+
+    The source collection itself when the .glb has all its objects, or when it
+    matches none of them (not exported yet, exported from elsewhere). Otherwise
+    a collection of just those objects, made once per source collection and
+    asset; it isn't in the scene and goes away with the instances."""
+    if not asset_src:
+        return collection
+    names = glb_node_names(asset_abs(root, asset_src))
+    if names is None:
+        warn("%s: cannot read glTF node names; showing the full source collection" % asset_src)
+        return collection
+    everything = list(collection.all_objects)
+    shown = [obj for obj in everything if obj.name in names]
+    if not shown or len(shown) == len(everything):
+        return collection
+    key = "%s|%s|%s" % (collection.library.filepath if collection.library else "", collection.name, asset_src)
+    view = next((c for c in bpy.data.collections if c.get(_C_ASSET_VIEW) == key), None)
+    if view is None:
+        view = bpy.data.collections.new("BB_View_%s" % os.path.splitext(os.path.basename(asset_src))[0])
+        view[_C_ASSET_VIEW] = key
+        view.instance_offset = collection.instance_offset
+        for obj in shown:
+            view.objects.link(obj)
+    return view
 
 
 def exported_asset(collection: bpy.types.Collection, root: str) -> str:
@@ -274,14 +418,17 @@ def _preview_collection(entry: dict[str, Any], root: str) -> bpy.types.Collectio
         warn("%s: asset %s does not exist" % (entry.get("name"), entry.get("src")))
         return None
     try:
-        objects, _ = _import_file(path)
+        objects, helpers = _import_file(path)
     except BridgeError as error:
         warn("%s: cannot load preview (%s)" % (entry.get("name"), error))
         return None
     collection = bpy.data.collections.new(stem)
     collection[P_PREVIEW] = True
     for obj in objects:
+        obj[_P_CONTEXT_OBJECT] = True
         collection.objects.link(obj)
+    for obj in helpers:
+        obj[_P_CONTEXT_OBJECT] = True
     return collection
 
 
@@ -340,6 +487,18 @@ def _clear_previous(scene: bpy.types.Scene) -> None:
     doomed = [obj for obj in scene.objects if P_ID in obj or P_PATH in obj]
     for obj in doomed:
         bpy.data.objects.remove(obj, do_unlink=True)
+    _clear_unit_geometry()
+
+
+def _clear_unit_geometry() -> None:
+    """Unit geometry and asset views no instance uses any more. A view holds
+    the source's objects, which stay; unit geometry is its own and goes too."""
+    for collection in [c for c in bpy.data.collections if c.get(_C_UNIT_GEOMETRY) and not c.users]:
+        for obj in list(collection.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.collections.remove(collection)
+    for collection in [c for c in bpy.data.collections if c.get(_C_ASSET_VIEW) and not c.users]:
+        bpy.data.collections.remove(collection)
 
 
 def _make_proxy_mesh(name: str, bounds: dict[str, Any]) -> bpy.types.Mesh:
@@ -369,6 +528,7 @@ def _make_proxy_mesh(name: str, bounds: dict[str, Any]) -> bpy.types.Mesh:
 def lock(obj: bpy.types.Object) -> None:
     """Context from Godot can be selected and framed (numpad .), but not moved.
     Changes wouldn't make it to Godot anyway."""
+    obj[_P_CONTEXT_OBJECT] = True
     obj.lock_location = (True, True, True)
     obj.lock_rotation = (True, True, True)
     obj.lock_rotation_w = True
@@ -397,43 +557,93 @@ def build(scene: bpy.types.Scene, manifest_path: str) -> dict[str, int]:
     forget_models_index()   # the models folder may have changed (git pull)
     manifest = load_manifest(manifest_path)
     root = project_root_for(manifest_path)
+    level = manifest["scene"]
+    if not _same_file(manifest_path, manifest_path_for(root, level)):
+        raise BridgeError("manifest path does not match its Godot scene: %s" % level)
     remember_project(root)
 
     _clear_previous(scene)
     layout = _ensure_collection(scene.collection, COLL_LAYOUT)
     locked = _ensure_collection(scene.collection, COLL_LOCKED)
 
-    counts = {"props": 0, "proxies": 0, "preview": 0}
-    models: dict[str, bpy.types.Object] = {}
-    for entry in manifest["nodes"]:
-        if entry.get("owner") != "blender":
-            continue
-        obj = _build_prop(entry, root)
-        layout.objects.link(obj)
-        models[entry["path"]] = obj
-        counts["props"] += 1
-        if obj.get(P_TIER) == "none":
-            counts["preview"] += 1
-    _parent_models(models)
-    _readable_empties(list(models.values()), 0.5)
+    counts, units, parts = build_level(root, manifest, layout, locked)
+    for obj in layout.objects:
+        if _P_ORIGINAL_XFORM in obj:
+            obj[_P_BUILT_XFORM] = blender_to_godot(obj.matrix_world)
 
-    counts["proxies"] = import_context(root, manifest, locked, Matrix.Identity(4))
-    scene[S_MANIFEST] = manifest_path
+    # Keep the actual objects, not just their ids: Shift+D copies custom
+    # properties, and deleting an original must not let a copy take its place.
+    scene[_S_UNITS] = units
+    # Godot paths may be longer than Blender's custom-property key limit.
+    scene[_S_PARTS] = {str(index): part for index, part in enumerate(parts.values())}
+
+    scene[S_SCENE] = level
     scene[S_ROOT] = root
     scene[S_WARNINGS] = list(WARNINGS)
     return counts
 
 
-def _parent_models(models: dict[str, bpy.types.Object]) -> None:
-    """A model that is a child of another model in Godot (gear on an armature)
-    is its child in Blender too, so moving the parent moves the children."""
-    for obj in models.values():
-        parent = models.get(str(obj.get(P_PARENT, "")))
-        if parent is None:
+def build_level(
+    root: str, manifest: dict[str, Any], layout: bpy.types.Collection, locked: bpy.types.Collection,
+) -> tuple[dict[str, int], dict[str, bpy.types.Object], dict[str, bpy.types.Object]]:
+    """Build the level in its own coordinates, for layout or locked cutscene context."""
+    report_progress("Loading the level")
+    proxies, geometry = import_context(root, manifest, locked, Matrix.Identity(4))
+    counts = {"props": 0, "units": 0, "parts": 0, "proxies": proxies, "preview": 0}
+    layout_nodes: dict[str, bpy.types.Object] = {}
+    units: dict[str, bpy.types.Object] = {}
+    parts: dict[str, bpy.types.Object] = {}
+    entries = [entry for entry in manifest["nodes"] if entry.get("owner") == "blender"]
+    for index, entry in enumerate(entries):
+        report_progress("Placing models", index, len(entries))
+        bb_id = entry["bb_id"]
+        if entry.get("kind") == "unit":
+            obj = _build_unit(entry, geometry)
+            units[bb_id] = obj
+            counts["units"] += 1
+            for part in entry["parts"]:
+                member = _build_asset(part, root, unit_id=bb_id)
+                layout.objects.link(member)
+                parts[part["path"]] = member
+                counts["parts"] += 1
+        else:
+            obj = _build_asset(entry, root)
+            counts["props"] += 1
+            if obj.get(P_TIER) == "none":
+                counts["preview"] += 1
+        layout.objects.link(obj)
+        layout_nodes[entry["path"]] = obj
+    _parent_layout(layout_nodes, units, parts)
+    _readable_empties([*layout_nodes.values(), *parts.values()], 0.5)
+
+    return counts, units, parts
+
+
+def _parent_layout(
+    layout_nodes: dict[str, bpy.types.Object],
+    units: dict[str, bpy.types.Object],
+    parts: dict[str, bpy.types.Object],
+) -> None:
+    """Follow the nearest exported ancestor, stopping at top-level boundaries."""
+    bpy.context.view_layer.update()
+    for obj in layout_nodes.values():
+        if obj.get(_P_TOP_LEVEL):
             continue
-        world = obj.matrix_world.copy()
-        obj.parent = parent
-        obj.matrix_world = world
+        path = str(obj[P_PARENT])
+        while path and path not in layout_nodes:
+            path = path.rpartition("/")[0]
+        if path:
+            _parent_keep_world(obj, layout_nodes[path])
+    for part in parts.values():
+        if not part.get(_P_TOP_LEVEL):
+            _parent_keep_world(part, units[part[P_UNIT]])
+
+
+def _parent_keep_world(obj: bpy.types.Object, parent: bpy.types.Object) -> None:
+    # Use the parent inverse rather than decomposing a transformed child TRS:
+    # a rotated child under a scaled parent can have a sheared local matrix.
+    obj.parent = parent
+    obj.matrix_parent_inverse = parent.matrix_world.inverted_safe()
 
 
 def _readable_empties(objects: list[bpy.types.Object], size: float) -> None:
@@ -452,30 +662,60 @@ def import_context(
     manifest: dict[str, Any],
     target: bpy.types.Collection,
     matrix: Matrix,
-) -> int:
-    """Locked surroundings from Godot into collection [target].
+) -> tuple[int, dict[str, bpy.types.Collection]]:
+    """Import locked Godot surroundings and separate the movable unit geometry.
 
-    Real geometry from ``.context.glb``; an older manifest without it gets
-    bounding boxes from ``bounds``. [matrix] moves the whole context, into the
-    model's local space when editing a model. Returns the number of Godot nodes.
+    Unit geometry is local to its unit and used only through a collection
+    instance. [matrix] moves the locked surroundings into the edited asset's
+    space when building the source editing context.
     """
     context_path = os.path.join(root, manifest.get("context_glb", ""))
     godot_entries = [e for e in manifest["nodes"] if e.get("owner") != "blender"]
-    objects: list[bpy.types.Object] | None = None
+    objects = None
+    geometry: dict[str, bpy.types.Collection] = {}
+    unit_tops: dict[bpy.types.Object, bpy.types.Collection] = {}
     if manifest.get("context_glb") and os.path.isfile(context_path):
         try:
-            objects, _ = _import_file(context_path)
+            objects, helpers = _import_file(context_path)
         except BridgeError as error:
             warn("cannot load context from Godot (%s), using bounding boxes" % error)
     if objects is not None:
+        for helper in helpers:
+            helper[_P_CONTEXT_OBJECT] = True
         for obj in objects:
-            target.objects.link(obj)
-            obj[P_PATH] = "context"
+            bb_id = obj.get(P_UNIT)
+            if not bb_id:
+                continue
+            collection = bpy.data.collections.new("BB_Unit_%s" % bb_id)
+            collection[_C_UNIT_GEOMETRY] = True
+            geometry[bb_id] = collection
+            unit_tops[obj] = collection
+            obj.name = "BB_Geometry_%s" % obj.name
+            obj.parent = None
+            obj.matrix_parent_inverse = Matrix.Identity(4)
+            obj.matrix_basis = Matrix.Identity(4)
+
+        locked_objects = []
+        for obj in objects:
+            ancestor = obj
+            while ancestor.parent is not None and "bb_node" not in ancestor and ancestor not in unit_tops:
+                ancestor = ancestor.parent
+            collection = unit_tops.get(ancestor)
+            if collection is not None:
+                collection.objects.link(obj)
+                if obj.type == "EMPTY":
+                    # The unit's own empty already shows its axes; the importer
+                    # sizes these by the scene, often hundreds of metres.
+                    obj.hide_viewport = True
+            else:
+                target.objects.link(obj)
+                obj[P_PATH] = str(ancestor.get("bb_node", ancestor.name))
+                locked_objects.append(obj)
+                if obj.parent is None:
+                    obj.matrix_world = matrix @ obj.matrix_world
             lock(obj)
-            if obj.parent is None:
-                obj.matrix_world = matrix @ obj.matrix_world
-        _readable_empties(objects, 1.0)
-        return len(godot_entries)
+        _readable_empties(locked_objects, 1.0)
+        return len(godot_entries), geometry
 
     boxes = []
     for entry in godot_entries:
@@ -483,25 +723,63 @@ def import_context(
         target.objects.link(obj)
         boxes.append(obj)
     _readable_empties(boxes, 1.0)
-    return len(godot_entries)
+    return len(godot_entries), geometry
 
 
-def _build_prop(entry: dict[str, Any], root: str) -> bpy.types.Object:
+def _place_empty(entry: dict[str, Any], collection: bpy.types.Collection | None) -> bpy.types.Object:
     obj = bpy.data.objects.new(entry["name"], None)
-    collection, relative = _resolve_source(entry, root)
-    if collection is not None:
-        obj.instance_type = "COLLECTION"
-        obj.instance_collection = collection
+    _instance(obj, collection)
     obj.empty_display_type = "PLAIN_AXES"
     obj.empty_display_size = 0.5
-    obj[P_ID] = entry["bb_id"]
     obj[P_PATH] = entry["path"]
+    if entry.get("top_level"):
+        obj[_P_TOP_LEVEL] = True
+    obj[_P_ORIGINAL_XFORM] = json.dumps(entry["xform"])
+    obj.matrix_world = godot_to_blender(entry["xform"])
+    return obj
+
+
+def _instance(obj: bpy.types.Object, collection: bpy.types.Collection | None) -> None:
+    obj.instance_type = "COLLECTION" if collection is not None else "NONE"
+    obj.instance_collection = collection
+
+
+def _build_asset(entry: dict[str, Any], root: str, unit_id: str = "") -> bpy.types.Object:
+    collection, relative = _resolve_source(entry, root)
+    obj = _place_empty(entry, collection)
     obj[P_SRC] = entry["src"]
-    obj[P_PARENT] = entry.get("parent", ".")
     obj[P_TIER] = "library" if relative else "none"
     if relative:
         obj[P_SRC_BLEND] = relative
-    obj.matrix_world = godot_to_blender(entry["xform"])
+    if unit_id:
+        obj[P_KIND] = "part"
+        obj[P_UNIT] = unit_id
+        lock(obj)
+    else:
+        _identify_layout(obj, entry, "model")
+    return obj
+
+
+def _identify_layout(obj: bpy.types.Object, entry: dict[str, Any], kind: str) -> None:
+    obj[P_KIND] = kind
+    obj[P_ID] = entry["bb_id"]
+    obj[P_PARENT] = entry.get("parent", ".")
+
+
+def _build_unit(entry: dict[str, Any], geometry: dict[str, bpy.types.Collection]) -> bpy.types.Object:
+    collection = geometry.get(entry["bb_id"])
+    if collection is None and entry.get("bounds"):
+        collection = bpy.data.collections.new("BB_Unit_%s" % entry["bb_id"])
+        collection[_C_UNIT_GEOMETRY] = True
+        name = "BB_Geometry_%s" % entry["name"]
+        box = bpy.data.objects.new(name, _make_proxy_mesh(name, entry["bounds"]))
+        box.display_type = "WIRE"
+        lock(box)
+        collection.objects.link(box)
+    obj = _place_empty(entry, collection)
+    _identify_layout(obj, entry, "unit")
+    obj[P_SRC] = entry.get("src", "")
+    obj[P_TYPE] = entry.get("type", "")
     return obj
 
 
@@ -534,12 +812,13 @@ def _new_id(taken: set[str]) -> str:
 def export(scene: bpy.types.Scene) -> dict[str, int]:
     """Writes transforms from Blender back to the manifest.
 
-    Godot-owned entries pass through unchanged; Blender doesn't edit them.
-    Objects without ``bb_id`` are ignored, so you can make helper geometry
-    in the layout without it ending up in the game.
+    Models can be moved, added or removed. A unit can only move; its
+    original object supplies the transform and its parts follow it.
     """
     manifest_path = stored_manifest_path(scene)
     manifest = load_manifest(manifest_path)
+    if manifest["scene"] != scene[S_SCENE]:
+        raise BridgeError("refusing to send: manifest is for %s, not %s" % (manifest["scene"], scene[S_SCENE]))
     # matrix_world is recomputed after a location change only with the depsgraph;
     # from a script or right after an edit the old position would go out.
     bpy.context.view_layer.update()
@@ -547,6 +826,7 @@ def export(scene: bpy.types.Scene) -> dict[str, int]:
         entry["bb_id"]: entry
         for entry in manifest["nodes"]
         if entry.get("owner") == "blender"
+        and entry.get("kind") != "unit"
     }
 
     nodes: list[dict[str, Any]] = [
@@ -558,14 +838,16 @@ def export(scene: bpy.types.Scene) -> dict[str, int]:
     # Shift+D copies the id too. The object still named as the entry was sent is
     # the original, whatever the copy is called; otherwise the copy would take over
     # the Godot node and the original would come back as a new instance.
-    models = sorted(scene_models(scene),
-                    key=lambda obj: originals.get(str(obj.get(P_ID, "")), {}).get("name") != obj.name)
+    models = sorted(
+        (obj for obj in scene.objects if obj.get(P_KIND) == "model"),
+        key=lambda obj: originals.get(str(obj.get(P_ID, "")), {}).get("name") != obj.name,
+    )
     for obj in models:
         entry, is_new = _entry_for(obj, originals, taken)
         if entry is None:
             continue
         taken.add(entry["bb_id"])
-        xform = blender_to_godot(obj.matrix_world)
+        xform = _layout_xform(obj)
         if is_new:
             counts["added"] += 1
         elif _xform_differs(entry["xform"], xform):
@@ -576,28 +858,70 @@ def export(scene: bpy.types.Scene) -> dict[str, int]:
         entry["name"] = obj.name
         nodes.append(entry)
 
+    units = scene.get(_S_UNITS, {})
+    parts = {member[P_PATH]: member for member in scene.get(_S_PARTS, {}).values() if member is not None}
+    scene_objects = scene.objects
+    for entry in manifest["nodes"]:
+        if entry.get("kind") != "unit":
+            continue
+        obj = units.get(entry["bb_id"])
+        if obj is None or scene_objects.get(obj.name) != obj:
+            counts["kept"] += 1
+        else:
+            xform = _layout_xform(obj)
+            moved = _xform_differs(entry["xform"], xform)
+            counts["moved" if moved else "kept"] += 1
+            entry["xform"] = xform
+            for part in entry["parts"]:
+                member = parts.get(part["path"])
+                if member is not None and scene_objects.get(member.name) == member:
+                    part["xform"] = _layout_xform(member)
+        nodes.append(entry)
+
     counts["removed"] = len(set(originals) - taken)
     manifest["nodes"] = nodes
     save_manifest(manifest_path, manifest)
     return counts
 
 
-def filter_models(models: list[bpy.types.Object], text: str) -> list[bpy.types.Object]:
-    """Models whose name, Godot path or asset contains [text]
+def filter_assets(assets: list[bpy.types.Object], text: str) -> list[bpy.types.Object]:
+    """Editable asset instances whose name, Godot path or asset contains [text]
     (case-insensitive; several words = all must match)."""
     words = text.lower().split()
     if not words:
-        return list(models)
+        return list(assets)
 
     def haystack(obj: bpy.types.Object) -> str:
         return " ".join((obj.name, str(obj.get(P_PATH, "")), os.path.basename(str(obj.get(P_SRC, ""))))).lower()
 
-    return [obj for obj in models if all(word in haystack(obj) for word in words)]
+    return [obj for obj in assets if all(word in haystack(obj) for word in words)]
 
 
-def scene_models(scene: bpy.types.Scene) -> list[bpy.types.Object]:
-    """Models that go to Godot, sorted by name (for the panel and export)."""
-    return sorted((obj for obj in scene.objects if P_ID in obj), key=lambda obj: obj.name)
+def is_asset_instance(obj: bpy.types.Object | None) -> bool:
+    return obj is not None and obj.get(P_KIND) in ("model", "part")
+
+
+def scene_assets(scene: bpy.types.Scene) -> list[bpy.types.Object]:
+    """Models and parts with replaceable art sources, sorted by name."""
+    return sorted((obj for obj in scene.objects if is_asset_instance(obj)), key=lambda obj: obj.name)
+
+
+def unit_of(scene: bpy.types.Scene, part: bpy.types.Object) -> bpy.types.Object | None:
+    if part.get(P_KIND) != "part":
+        return None
+    unit = scene.get(_S_UNITS, {}).get(part[P_UNIT])
+    return unit if unit is not None and scene.objects.get(unit.name) == unit else None
+
+
+def select_units_of_parts(scene: bpy.types.Scene, view_layer: bpy.types.ViewLayer) -> None:
+    """Select the unit with an inheriting part so transforms move them together.
+    The part stays active for its Tab menu."""
+    for obj in view_layer.objects.selected:
+        if obj.get(_P_TOP_LEVEL):
+            continue
+        unit = unit_of(scene, obj)
+        if unit is not None and not unit.select_get(view_layer=view_layer):
+            unit.select_set(True, view_layer=view_layer)
 
 
 def _entry_for(
@@ -619,9 +943,10 @@ def _entry_for(
     template = dict(source) if source is not None else {
         "owner": "blender",
         "src": str(obj.get(P_SRC, "")),
-        "tier": str(obj.get(P_TIER, "none")),
         "parent": str(obj.get(P_PARENT, ".")),
     }
+    if obj.get(_P_TOP_LEVEL):
+        template["top_level"] = True
     if not template.get("src"):
         return None, False
     fresh = _new_id(taken | set(originals))
@@ -629,6 +954,14 @@ def _entry_for(
     template["bb_id"] = fresh
     template["path"] = "%s/%s" % (template.get("parent", "."), obj.name)
     return template, True
+
+
+def _layout_xform(obj: bpy.types.Object) -> list[float]:
+    current = blender_to_godot(obj.matrix_world)
+    built = obj.get(_P_BUILT_XFORM)
+    # Blender decomposes the input into TRS, losing shear and rounding numbers.
+    # Use the lossless input only while the displayed world transform is unchanged.
+    return json.loads(obj[_P_ORIGINAL_XFORM]) if built is not None and not _xform_differs(built, current) else current
 
 
 def _xform_differs(left: list[float], right: list[float], epsilon: float = 1e-5) -> bool:
@@ -724,7 +1057,7 @@ def _export_path(target: str, blend_path: str) -> str:
 def model_collections() -> list[bpy.types.Collection]:
     """The models of the open .blend: its own collections with an exporter."""
     return [c for c in bpy.data.collections
-            if c.library is None and len(c.exporters) and c.name != COLL_CONTEXT and not c.get(P_PREVIEW)]
+            if c.library is None and len(c.exporters) and not c.get(_C_CONTEXT) and not c.get(P_PREVIEW)]
 
 
 def _has_path(collection: bpy.types.Collection) -> bool:
@@ -931,7 +1264,7 @@ def promote_to_library(obj: bpy.types.Object, root: str) -> str:
     collection = obj.instance_collection
     if collection is None:
         raise BridgeError("the object has nothing to save; the .glb preview is missing too")
-    if collection.library is not None:
+    if collection.library is not None or collection.get(_C_ASSET_VIEW):
         raise BridgeError("the asset already has a source")
 
     asset_src = str(obj.get(P_SRC, ""))
@@ -941,6 +1274,8 @@ def promote_to_library(obj: bpy.types.Object, root: str) -> str:
         raise BridgeError("%s already exists; pick it as the source" % target)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     collection.pop(P_PREVIEW, None)
+    for child in (*collection.all_objects, *_bone_shapes(collection.all_objects)):
+        child.pop(_P_CONTEXT_OBJECT, None)
     set_export_target(collection, asset_abs(root, asset_src), root, target)
     bpy.data.libraries.write(target, {collection}, fake_user=True)
     forget_models_index()
@@ -977,6 +1312,18 @@ def new_source(root: str, asset_src: str) -> str:
 # source file.
 
 COLL_CONTEXT = "BB_Context"
+_C_CONTEXT = "bb_temporary_context"
+
+
+def new_context_collection(scene: bpy.types.Scene) -> bpy.types.Collection:
+    collection = bpy.data.collections.new(COLL_CONTEXT)
+    collection[_C_CONTEXT] = True
+    scene.collection.children.link(collection)
+    return collection
+
+
+def context_collection() -> bpy.types.Collection | None:
+    return next((c for c in bpy.context.scene.collection.children_recursive if c.get(_C_CONTEXT)), None)
 
 
 def _sessions_path() -> str:
@@ -1095,8 +1442,22 @@ def _start_session(session: dict[str, Any]) -> None:
     _write_sessions(sessions)
 
 
-def begin_edit(scene: bpy.types.Scene, obj: bpy.types.Object) -> str:
-    """Sends pending changes to Godot and prepares source editing.
+def model_view(view_matrix: Matrix, distance: float, model_world: Matrix) -> tuple[Matrix, float]:
+    """A 3D view of the scene moved into the space of the model at ``model_world``,
+    where ``build_context`` puts the surroundings: the model is seen from the same
+    place and angle. The surroundings shrink by the model's scale, so the view's
+    offset and distance do too. Returns (view matrix, view distance)."""
+    location, rotation, scale = model_world.decompose()
+    factor = (abs(scale.x) + abs(scale.y) + abs(scale.z)) / 3.0 or 1.0
+    view = view_matrix @ Matrix.LocRotScale(location, rotation, None)
+    view.translation = view.translation / factor
+    return view, distance / factor
+
+
+def begin_edit(scene: bpy.types.Scene, obj: bpy.types.Object,
+               region_3d: bpy.types.RegionView3D | None = None) -> str:
+    """Sends pending changes to Godot and prepares source editing. The view of
+    ``region_3d`` is kept for the source (``take_edit_view``).
 
     Returns the path to the source .blend to open.
     """
@@ -1109,15 +1470,24 @@ def begin_edit(scene: bpy.types.Scene, obj: bpy.types.Object) -> str:
         raise BridgeError("%s needs the models folder; set it in the Blenderang panel" % stored)
     if not os.path.isfile(source):
         raise BridgeError("source does not exist: %s" % source)
-    manifest = stored_manifest_path(scene)
+    level = scene.get(S_SCENE, "")
     export(scene)
-    _start_session({
-        "manifest": manifest,
+    session = {
+        "scene": level,
         "bb_id": str(obj.get(P_ID, "")),
+        "path": str(obj.get(P_PATH, "")),
         "source": os.path.abspath(source),
         "asset": str(obj.get(P_SRC, "")),
         "root": root,
-    })
+    }
+    if region_3d is not None:
+        view, distance = model_view(region_3d.view_matrix, region_3d.view_distance, obj.matrix_world)
+        session["view"] = {
+            "matrix": [list(row) for row in view],
+            "distance": distance,
+            "perspective": "ORTHO" if region_3d.view_perspective == "ORTHO" else "PERSP",
+        }
+    _start_session(session)
     return source
 
 
@@ -1133,7 +1503,6 @@ def begin_source_edit(root: str, asset_src: str, source: str) -> str:
         raise BridgeError("%s contains no collection" % source)
     remember_project(root)
     _start_session({
-        "manifest": "",
         "bb_id": "",
         "source": os.path.abspath(source),
         "asset": asset_src,
@@ -1152,7 +1521,18 @@ def _open_file_session() -> dict[str, Any] | None:
 def edit_session() -> dict[str, Any] | None:
     """The model edit from a scene in progress, if its source is the file currently open."""
     session = _open_file_session()
-    return session if session is not None and session.get("manifest") else None
+    return session if session is not None and session.get("scene") else None
+
+
+def take_edit_view() -> dict[str, Any] | None:
+    """The scene's view moved into the model's space (``begin_edit``), once:
+    reopening the source later keeps the view the user left it with."""
+    session = edit_session()
+    if session is None or "view" not in session:
+        return None
+    view = session.pop("view")
+    _start_session(session)
+    return view if isinstance(view, dict) else None
 
 
 def take_opened_source() -> dict[str, Any] | None:
@@ -1160,7 +1540,7 @@ def take_opened_source() -> dict[str, Any] | None:
     Entries from older versions, which bound a source to its asset on this
     machine, are taken the same way; the binding moves into the file."""
     session = _open_file_session()
-    if session is None or session.get("manifest"):
+    if session is None or session.get("scene"):
         return None
     sessions = _read_sessions()
     sessions.pop(_session_key(bpy.data.filepath), None)
@@ -1277,7 +1657,7 @@ def end_edit(session: dict[str, Any]) -> str:
     sessions = _read_sessions()
     sessions.pop(_session_key(session["source"]), None)
     _write_sessions(sessions)
-    return session["manifest"]
+    return manifest_path_for(session["root"], session["scene"])
 
 
 def build_context(session: dict[str, Any]) -> int:
@@ -1290,32 +1670,54 @@ def build_context(session: dict[str, Any]) -> int:
     """
     clear_context()
     WARNINGS.clear()
-    if not session.get("manifest"):
+    level = session.get("scene")
+    if not level:
         return 0   # opened from Godot's FileSystem, there is no scene around
-    manifest = load_manifest(session["manifest"])
-    focus = next((e for e in manifest["nodes"] if e.get("bb_id") == session["bb_id"]), None)
+    root = session["root"]
+    manifest = load_manifest(manifest_path_for(root, level))
+    if manifest["scene"] != level:
+        raise BridgeError("manifest does not belong to this scene: %s" % level)
+    units = []
+    assets = []
+    for entry in manifest["nodes"]:
+        if entry.get("owner") != "blender":
+            continue
+        if entry.get("kind") == "unit":
+            units.append(entry)
+            assets.extend(entry["parts"])
+        else:
+            assets.append(entry)
+    bb_id = session.get("bb_id")
+    if bb_id:
+        focus = next((e for e in assets if e.get("bb_id") == bb_id), None)
+    else:
+        path = session.get("path")
+        focus = next((e for e in assets if not e.get("bb_id") and e.get("path") == path), None)
     if focus is None:
         return 0
-    root = session["root"]
     to_local = godot_to_blender(focus["xform"]).inverted()
     edited = session_collection(session)
 
-    context = bpy.data.collections.new(COLL_CONTEXT)
-    bpy.context.scene.collection.children.link(context)
-    built = import_context(root, manifest, context, to_local)
-    for entry in manifest["nodes"]:
-        if entry.get("owner") != "blender" or entry is focus:
+    context = new_context_collection(bpy.context.scene)
+    built, geometry = import_context(root, manifest, context, to_local)
+    for entry in units:
+        # The glTF snapshot can predate moves we sent just before Edit.
+        obj = _build_unit(entry, geometry)
+        obj.matrix_world = to_local @ godot_to_blender(entry["xform"])
+        lock(obj)
+        context.objects.link(obj)
+        built += 1
+    for entry in assets:
+        if entry is focus:
             continue
         if entry.get("src") == session.get("asset") and edited is not None:
-            source = edited
+            source = asset_view(edited, session["asset"], root)
         else:
             source = _preview_collection(entry, root)
         if source is None:
             obj = _build_box(entry, to_local)
         else:
-            obj = bpy.data.objects.new(entry["name"], None)
-            obj.instance_type = "COLLECTION"
-            obj.instance_collection = source
+            obj = _place_empty(entry, source)
             obj.matrix_world = to_local @ godot_to_blender(entry["xform"])
             lock(obj)
         context.objects.link(obj)
@@ -1323,22 +1725,58 @@ def build_context(session: dict[str, Any]) -> int:
     return built
 
 
-def clear_context() -> None:
-    """Removes the context including everything created for it (previews, meshes,
-    materials). Called before every save, so nothing gets into the source."""
-    context = bpy.data.collections.get(COLL_CONTEXT)
-    if context is None:
-        return
-    for obj in list(context.all_objects):
+def _bone_shapes(objects: Iterable[bpy.types.Object]) -> set[bpy.types.Object]:
+    return {bone.custom_shape for obj in objects if obj.type == "ARMATURE"
+            for bone in obj.pose.bones if bone.custom_shape is not None}
+
+
+def _remove_context_objects(collection: bpy.types.Collection) -> set[bpy.types.Object]:
+    generated = [obj for obj in collection.all_objects if obj.library is None and obj.get(_P_CONTEXT_OBJECT)]
+    helpers = {obj for obj in _bone_shapes(generated) if obj.library is None
+               and obj.get(_P_CONTEXT_OBJECT) and not obj.users_collection}
+    for obj in generated:
         bpy.data.objects.remove(obj, do_unlink=True)
-    bpy.data.collections.remove(context)
-    for collection in [c for c in bpy.data.collections if c.get(P_PREVIEW)]:
-        for obj in list(collection.all_objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        bpy.data.collections.remove(collection)
-    # Data without users wouldn't be saved anyway; purge just clears it from memory
-    # so it doesn't pile up on the next save. Fake users aren't deleted.
-    bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
+    return helpers
+
+
+def _unlink_context_collection(collection: bpy.types.Collection, roots: list[bpy.types.Collection]) -> None:
+    objects = list(collection.objects)
+    children = list(collection.children)
+    bpy.data.collections.remove(collection)
+    for obj in objects:
+        if not obj.users_collection:
+            for root in roots:
+                root.objects.link(obj)
+    for child in children:
+        for root in roots:
+            if child not in root.children_recursive:
+                root.children.link(child)
+
+
+def clear_context() -> None:
+    """Discard tagged previews before saving without touching authored data."""
+    contexts = [c for c in bpy.data.collections if c.library is None and c.get(_C_CONTEXT)]
+    if not contexts:
+        return
+    helpers = set()
+    for context in contexts:
+        roots = [scene.collection for scene in bpy.data.scenes if context in scene.collection.children_recursive]
+        if not roots:
+            roots = [bpy.context.scene.collection]
+        instances = {obj.instance_collection for obj in context.all_objects if obj.get(_P_CONTEXT_OBJECT)}
+        helpers.update(_remove_context_objects(context))
+        _unlink_context_collection(context, roots)
+        for collection in instances:
+            if collection is None or collection.library is not None or collection.users:
+                continue
+            if collection.get(P_PREVIEW) or collection.get(_C_UNIT_GEOMETRY):
+                helpers.update(_remove_context_objects(collection))
+            elif not collection.get(_C_ASSET_VIEW):
+                continue
+            _unlink_context_collection(collection, roots)
+    for obj in helpers:
+        if not obj.users:
+            bpy.data.objects.remove(obj)
 
 
 def session_collection(session: dict[str, Any]) -> bpy.types.Collection | None:
@@ -1346,7 +1784,8 @@ def session_collection(session: dict[str, Any]) -> bpy.types.Collection | None:
     if not session.get("asset"):
         return None
     own = [c for c in bpy.data.collections
-           if c.library is None and c.name != COLL_CONTEXT and not c.get(P_PREVIEW)]
+           if c.library is None and not c.get(_C_CONTEXT)
+           and not c.get(P_PREVIEW) and not c.get(_C_UNIT_GEOMETRY) and not c.get(_C_ASSET_VIEW)]
     return model_collection(own, session["asset"], session["root"])
 
 
@@ -1392,27 +1831,30 @@ def _source_label(obj: bpy.types.Object, tier: str, source: str) -> str:
 
 
 def describe(obj: bpy.types.Object) -> tuple[str, list[tuple[str, str]]]:
-    """What the Detail panel shows about an object: kind and rows (label, value).
-
-    Kinds: ``model`` (sent to Godot), ``godot`` (context from Godot,
-    for reference only), ``helper`` (helper object, not sent to Godot).
-    """
-    if P_ID in obj:
+    """What the Detail panel shows about an object: kind and rows (label, value)."""
+    kind = obj.get(P_KIND)
+    path = str(obj.get(P_PATH, ""))
+    if kind == "unit":
+        return kind, [
+            ("Godot node", path),
+            ("Scene", str(obj.get(P_SRC, "")).replace("res://", "", 1) or "(in this scene)"),
+            ("Type", str(obj.get(P_TYPE, ""))),
+        ]
+    if is_asset_instance(obj):
         tier = obj.get(P_TIER, "none")
         source = obj.get(P_SRC_BLEND, "")
-        rows = [
-            ("Godot node", str(obj.get(P_PATH, ""))),
-            ("Parent", str(obj.get(P_PARENT, "."))),
+        rows = [("Godot node", path)]
+        if kind == "model":
+            rows.append(("Parent", str(obj.get(P_PARENT, "."))))
+        rows.extend([
             ("Asset", str(obj.get(P_SRC, "")).replace("res://", "", 1)),
             ("Source", _source_label(obj, tier, source)),
-            ("Id", str(obj.get(P_ID, ""))),
-        ]
-        return "model", rows
-    unit = obj
-    while unit.parent is not None and unit.parent.parent is not None:
-        unit = unit.parent
-    if obj.get(P_PATH) == "context" or unit.get(P_PATH) == "context":
-        return "godot", [("Godot node", unit.name)]
+        ])
+        if kind == "model":
+            rows.append(("Id", str(obj.get(P_ID, ""))))
+        return kind, rows
+    if path:
+        return "godot", [("Godot node", path)]
     return "helper", []
 
 
@@ -1626,8 +2068,8 @@ def source_choice(root: str, asset_src: str) -> str:
     return ""
 
 
-def _models_of(scene: bpy.types.Scene, asset_src: str) -> list[bpy.types.Object]:
-    return [o for o in scene_models(scene) if o.get(P_SRC) == asset_src]
+def _asset_instances(scene: bpy.types.Scene, asset_src: str) -> list[bpy.types.Object]:
+    return [o for o in scene.objects if is_asset_instance(o) and o.get(P_SRC) == asset_src]
 
 
 def choose_source(scene: bpy.types.Scene, asset_src: str, blend_path: str) -> tuple[str, bool]:
@@ -1661,8 +2103,8 @@ def choose_source(scene: bpy.types.Scene, asset_src: str, blend_path: str) -> tu
                 handle.write(stored)
         if asset_src in local_sources(root):
             _write_local(root, asset_src, "")
-    for obj in _models_of(scene, asset_src):
-        obj.instance_collection = collection
+    for obj in _asset_instances(scene, asset_src):
+        _instance(obj, collection)
         obj[P_TIER] = "library"
         obj[P_SRC_BLEND] = stored
     return stored, personal
@@ -1687,7 +2129,7 @@ def set_models_folder(scene: bpy.types.Scene, folder: str) -> None:
     if not root:
         raise BridgeError("the scene has no manifest loaded")
     store_models_folder(root, folder)
-    for asset_src in sorted({str(obj.get(P_SRC, "")) for obj in scene_models(scene)}):
+    for asset_src in sorted({str(obj[P_SRC]) for obj in scene_assets(scene)}):
         _relink(scene, root, asset_src)
 
 
@@ -1708,9 +2150,9 @@ def store_models_folder(root: str, folder: str) -> None:
 
 def _relink(scene: bpy.types.Scene, root: str, asset_src: str) -> None:
     """Points all instances of the asset at its source as resolved now."""
-    for obj in _models_of(scene, asset_src):
+    for obj in _asset_instances(scene, asset_src):
         collection, stored = _resolve_source({"name": obj.name, "src": asset_src}, root)
-        obj.instance_collection = collection
+        _instance(obj, collection)
         obj[P_TIER] = "library" if stored else "none"
         if stored:
             obj[P_SRC_BLEND] = stored

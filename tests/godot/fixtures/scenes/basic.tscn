@@ -1,77 +1,87 @@
 [gd_scene format=3]
 
-[ext_resource type="PackedScene" path="res://fixtures/assets/crate.glb" id="1_w0xm7"]
-[ext_resource type="PackedScene" path="res://fixtures/assets/tower.glb" id="2_jfshb"]
-[ext_resource type="PackedScene" path="res://fixtures/assets/barrel.fbx" id="3_13hfb"]
-[ext_resource type="PackedScene" path="res://fixtures/scenes/player.tscn" id="4_44hmq"]
-[ext_resource type="PackedScene" path="res://fixtures/assets/rig.glb" id="5_hsff3"]
+[ext_resource type="PackedScene" path="res://fixtures/assets/crate.glb" id="1_jfshb"]
+[ext_resource type="PackedScene" path="res://fixtures/assets/tower.glb" id="2_13hfb"]
+[ext_resource type="PackedScene" path="res://fixtures/assets/barrel.fbx" id="3_44hmq"]
+[ext_resource type="PackedScene" path="res://fixtures/scenes/player.tscn" id="4_hsff3"]
+[ext_resource type="PackedScene" path="res://fixtures/scenes/house.tscn" id="5_ykat5"]
+[ext_resource type="PackedScene" path="res://fixtures/assets/rig.glb" id="6_6uqui"]
 
-[sub_resource type="BoxMesh" id="BoxMesh_ykat5"]
+[sub_resource type="BoxMesh" id="BoxMesh_k5m8q"]
 size = Vector3(4, 3, 4)
 
-[sub_resource type="BoxShape3D" id="BoxShape3D_6uqui"]
+[sub_resource type="BoxShape3D" id="BoxShape3D_uueau"]
 size = Vector3(4, 3, 4)
 
-[sub_resource type="SphereMesh" id="SphereMesh_k5m8q"]
+[sub_resource type="SphereMesh" id="SphereMesh_3q71y"]
 
-[node name="Basic" type="Node3D" unique_id=714066686]
+[node name="Basic" type="Node3D" unique_id=1445973480]
 
-[node name="Props" type="Node3D" parent="." unique_id=793892621]
+[node name="Props" type="Node3D" parent="." unique_id=2053770471]
 
-[node name="Crate" parent="Props" unique_id=2066179488 instance=ExtResource("1_w0xm7")]
+[node name="Crate" parent="Props" unique_id=1447543118 instance=ExtResource("1_jfshb")]
 transform = Transform3D(0.8660254, 0, 0.5, 0, 1, 0, -0.5, 0, 0.8660254, 2, 0, 3)
 
-[node name="Tower" parent="Props" unique_id=1005664823 instance=ExtResource("2_jfshb")]
+[node name="Tower" parent="Props" unique_id=157785499 instance=ExtResource("2_13hfb")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4, 0, 1)
 
-[node name="Barrel" parent="Props" unique_id=495031881 instance=ExtResource("3_13hfb")]
+[node name="Barrel" parent="Props" unique_id=297617628 instance=ExtResource("3_44hmq")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -5)
 
-[node name="Rotated" type="Node3D" parent="." unique_id=1314026853]
+[node name="Rotated" type="Node3D" parent="." unique_id=114097713]
 transform = Transform3D(-8.742278e-08, 0, 2, 0, 2, 0, -2, 0, -8.742278e-08, 10, 2, 0)
 
-[node name="InRotated" parent="Rotated" unique_id=1603786911 instance=ExtResource("1_w0xm7")]
+[node name="InRotated" parent="Rotated" unique_id=413001517 instance=ExtResource("1_jfshb")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0)
 
-[node name="Detached" parent="Rotated" unique_id=2130812825 instance=ExtResource("1_w0xm7")]
+[node name="Detached" parent="Rotated" unique_id=1298994214 instance=ExtResource("1_jfshb")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 20, 0, 20)
 top_level = true
 
-[node name="Player" parent="." unique_id=1733719401 instance=ExtResource("4_44hmq")]
+[node name="Player" parent="." unique_id=1840430490 instance=ExtResource("4_hsff3")]
 
-[node name="Building" type="StaticBody3D" parent="." unique_id=1161340235]
+[node name="Building" type="StaticBody3D" parent="." unique_id=772372319]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -10, 0, -10)
 
-[node name="Mesh" type="MeshInstance3D" parent="Building" unique_id=1887563196]
+[node name="Mesh" type="MeshInstance3D" parent="Building" unique_id=950959339]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5, 0)
-mesh = SubResource("BoxMesh_ykat5")
+mesh = SubResource("BoxMesh_k5m8q")
 
-[node name="Shape" type="CollisionShape3D" parent="Building" unique_id=1673121915]
+[node name="Shape" type="CollisionShape3D" parent="Building" unique_id=2100965421]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5, 0)
-shape = SubResource("BoxShape3D_6uqui")
+shape = SubResource("BoxShape3D_uueau")
 
-[node name="Decoration" parent="Building" unique_id=529480130 instance=ExtResource("1_w0xm7")]
+[node name="Decoration" parent="Building" unique_id=616118533 instance=ExtResource("1_jfshb")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3, 0)
 
-[node name="Character" parent="." unique_id=1015632350 instance=ExtResource("5_hsff3")]
+[node name="House" parent="." unique_id=1756827109 instance=ExtResource("5_ykat5")]
+transform = Transform3D(-4.371139e-08, 0, 1, 0, 1, 0, -1, 0, -4.371139e-08, 8, 0, 8)
+
+[node name="Character" parent="." unique_id=1401537426 instance=ExtResource("6_6uqui")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5, 0, -2)
 
-[node name="Helmet" parent="Character" unique_id=2095934152 instance=ExtResource("1_w0xm7")]
+[node name="Helmet" parent="Character" unique_id=1298607477 instance=ExtResource("1_jfshb")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.8, 0)
 
-[node name="Socket" type="Marker3D" parent="Character" unique_id=1397505327]
+[node name="Socket" type="Marker3D" parent="Character" unique_id=8024494]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
 
-[node name="Spawn" type="Marker3D" parent="." unique_id=358801434]
+[node name="Spawn" type="Marker3D" parent="." unique_id=786529713]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1)
 
-[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1312659063]
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=51183651]
 transform = Transform3D(0.8660254, -0.35355338, 0.35355338, 0, 0.70710677, 0.70710677, -0.5, -0.6123724, 0.6123724, 0, 0, 0)
 
-[node name="Logic" type="Node" parent="." unique_id=1481305150]
+[node name="Camera" type="Camera3D" parent="." unique_id=2012139344]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 10)
+fov = 60.0
 
-[node name="Floating" type="Node3D" parent="Logic" unique_id=1880500618]
+[node name="Cutscenes" type="AnimationPlayer" parent="." unique_id=157282804]
+
+[node name="Logic" type="Node" parent="." unique_id=1652488401]
+
+[node name="Floating" type="Node3D" parent="Logic" unique_id=2114061526]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 5, 0)
 
-[node name="Sphere" type="MeshInstance3D" parent="Logic/Floating" unique_id=731813805]
-mesh = SubResource("SphereMesh_k5m8q")
+[node name="Sphere" type="MeshInstance3D" parent="Logic/Floating" unique_id=1949662711]
+mesh = SubResource("SphereMesh_3q71y")

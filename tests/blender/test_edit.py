@@ -13,6 +13,32 @@ import harness
 from harness import BridgeCase, godot_to_blender_point
 
 
+class ContextCleanupTest(BridgeCase):
+    def test_clear_and_save_preserve_a_user_collection_named_bb_context(self):
+        scene = bpy.context.scene
+        named = bpy.data.collections.new(bridge.COLL_CONTEXT)
+        other = bpy.data.collections.new("Other")
+        for collection in (named, other):
+            scene.collection.children.link(collection)
+        rig = bpy.data.objects.new("UserCameraRig", None)
+        shared = bpy.data.objects.new("UserSharedRig", None)
+        named.objects.link(rig)
+        named.objects.link(shared)
+        other.objects.link(shared)
+
+        self.assertIsNone(bridge.context_collection())
+        bridge.clear_context()
+        self.assertEqual(set(named.objects), {rig, shared})
+        path = os.path.join(harness.PIPELINE, "unrelated.blend")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        self.assertEqual(bpy.ops.wm.save_as_mainfile(filepath=path), {"FINISHED"})
+        bpy.ops.wm.open_mainfile(filepath=path, load_ui=False)
+        self.assertEqual({obj.name for obj in bpy.data.collections[bridge.COLL_CONTEXT].objects},
+                         {"UserCameraRig", "UserSharedRig"})
+        self.assertEqual({c.name for c in bpy.data.objects["UserSharedRig"].users_collection},
+                         {bridge.COLL_CONTEXT, "Other"})
+
+
 class EditTest(BridgeCase):
     def start_edit(self, name: str = "Tower") -> None:
         self.open_scene()
@@ -44,7 +70,7 @@ class EditTest(BridgeCase):
         offset = godot_to_blender_point(-10, 0, -10) - godot_to_blender_point(-4, 0, 1)
         self.assertVectorAlmostEqual(bpy.data.objects["Building"].matrix_world.translation, offset)
         building = bpy.data.objects["Building"]
-        self.assertTrue(any(c.type == "MESH" for c in building.children_recursive), "context has real geometry")
+        self.assertTrue(any(c.type == "MESH" for c in building.instance_collection.objects), "context has real geometry")
 
     def test_context_is_locked(self):
         self.start_edit()
@@ -56,9 +82,42 @@ class EditTest(BridgeCase):
         edited = bpy.data.collections["crate"]
         for name in ("InRotated", "Detached"):
             self.assertIs(bpy.data.objects[name].instance_collection, edited, name)
+        self.assertIs(bpy.data.objects["Decoration"].instance_collection, edited, "parts show live edits too")
+
+    def test_editing_a_part_uses_its_path_and_refreshed_world_transform(self):
+        scene = self.open_scene()
+        house = scene.objects["House"]
+        chimney = scene.objects["Chimney"]
+        house.location.x += 6
+        bpy.context.view_layer.update()
+        to_local = chimney.matrix_world.inverted()
+        other = to_local @ scene.objects["Tower"].matrix_world.translation
+        floor_unit = to_local @ house.matrix_world.translation
+        self.assertEqual(bpy.ops.bb.promote_source(name="Chimney"), {"FINISHED"})
+        self.assertEqual(bpy.ops.bb.edit_source(name="Chimney"), {"FINISHED"})
+        session = bridge.edit_session()
+        self.assertEqual(session["bb_id"], "")
+        self.assertEqual(session["path"], "House/Chimney")
+        self.assertTrue(bpy.data.filepath.endswith("tower.blend"))
+        context = bpy.data.collections[bridge.COLL_CONTEXT].objects
+        self.assertNotIn("Chimney", context)
+        self.assertIn("Keg", context)
+        self.assertIs(context["Tower"].instance_collection, bridge.session_collection(session))
+        self.assertVectorAlmostEqual(context["Tower"].matrix_world.translation, other)
+        self.assertVectorAlmostEqual(context["House"].matrix_world.translation, floor_unit)
+        self.assertIsNotNone(context["House"].instance_collection.objects.get("Floor"))
 
     def test_save_regenerates_glb_and_never_stores_context(self):
         self.start_edit()
+        context = bridge.context_collection()
+        context.name = "Temporary Surroundings"
+        generated = {obj.name for obj in context.all_objects}
+        scene = bpy.context.scene
+        only_in_context = bpy.data.objects.new("User reference", None)
+        shared = bpy.data.objects.new("User shared reference", None)
+        context.objects.link(only_in_context)
+        context.objects.link(shared)
+        scene.collection.objects.link(shared)
         glb = os.path.join(harness.ASSETS, "tower.glb")
         before = os.stat(glb).st_mtime_ns
         time.sleep(0.05)
@@ -75,8 +134,13 @@ class EditTest(BridgeCase):
                 meshes = set(data_from.meshes)
         finally:
             os.remove(copy)
+        self.assertIn(only_in_context.name, scene.collection.objects)
+        self.assertEqual(list(shared.users_collection), [scene.collection])
+        self.assertTrue({only_in_context.name, shared.name} <= objects, "user references survive the save")
+        self.assertNotIn("Temporary Surroundings", collections)
         self.assertNotIn(bridge.COLL_CONTEXT, collections)
-        self.assertFalse({"Building", "Player", "Godot", "Crate"} & objects, objects)
+        self.assertFalse({c for c in collections if c.startswith("BB_Unit_")}, "unit geometry wasn't saved")
+        self.assertFalse(generated & objects, generated & objects)
         self.assertFalse({m for m in meshes if "crate" in m.lower()}, "previews of other models were saved")
 
     def test_return_to_scene(self):
@@ -172,6 +236,18 @@ class EditTest(BridgeCase):
         bpy.ops.wm.save_mainfile()
         self.assertGreater(os.stat(glb).st_mtime_ns, before)
 
+    def test_view_moves_into_the_model_space_with_the_surroundings(self):
+        from mathutils import Euler, Matrix, Vector
+        model = Matrix.LocRotScale(Vector((5, -3, 2)), Euler((0.3, -0.2, 1.1)), Vector((2, 2, 2)))
+        view = Matrix.LocRotScale(Vector((1, 4, -20)), Euler((1.0, 0.1, -0.6)), None)
+        local_view, distance = bridge.model_view(view, 12.0, model)
+        self.assertAlmostEqual(distance, 6.0, places=5, msg="the surroundings shrink by the model's scale")
+        for point in (Vector((0, 0, 0)), Vector((-10, 7, 3)), model.translation):
+            # build_context places surroundings with the inverse of the model's world matrix.
+            in_scene = view @ point
+            in_source = local_view @ (model.inverted() @ point)
+            self.assertVectorAlmostEqual(in_source, in_scene / 2.0)
+
 
 def glb_vertex_count(path: str) -> int:
     with open(path, "rb") as handle:
@@ -255,7 +331,7 @@ class SourceFromGodotTest(BridgeCase):
         bpy.ops.wm.open_mainfile(filepath=tower)
         session = bridge.edit_session()
         self.assertIsNotNone(session, "Tower's edit survived")
-        self.assertTrue(session["manifest"].endswith("basic.json"))
+        self.assertEqual(session["scene"], "res://fixtures/scenes/basic.tscn")
 
 
 class SeveralModelsTest(BridgeCase):

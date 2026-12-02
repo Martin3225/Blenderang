@@ -1,7 +1,7 @@
 __pycache__/
 *.pyc
 .pipeline/
-tests/.work/
+tests/.work*/
 tests/.cache/
 tests/godot/.godot/
 tests/godot/addons/blenderang

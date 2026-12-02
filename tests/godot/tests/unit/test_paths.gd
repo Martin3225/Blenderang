@@ -103,7 +103,7 @@ func test_empty_override_removes_marker() -> void:
 func test_choose_inside_project_is_shared() -> void:
 	_cleanup()
 	write_file(ELSEWHERE, "")
-	check(not BBPaths.choose_source(ASSET, ProjectSettings.globalize_path(ELSEWHERE)), "inside the project it isn't personal")
+	eq(BBPaths.choose_source(ASSET, ProjectSettings.globalize_path(ELSEWHERE)), BBPaths.SourceChoice.SHARED, "inside the project it is shared")
 	eq(BBPaths.read_override(ASSET), "fixtures/elsewhere.blend", "written to .bbsrc")
 	eq(BBPaths.read_local(ASSET), "", "nothing personal")
 	_cleanup()
@@ -113,7 +113,7 @@ func test_choose_inside_project_is_shared() -> void:
 func test_choose_outside_project_is_personal() -> void:
 	_cleanup()
 	_make_outside()
-	check(BBPaths.choose_source(ASSET, _outside), "outside the project it's personal")
+	eq(BBPaths.choose_source(ASSET, _outside), BBPaths.SourceChoice.PERSONAL, "outside the project it is personal")
 	check(not FileAccess.file_exists(BBPaths.override_path(ASSET)), "nothing shared is written to the project")
 	eq(BBPaths.read_local(ASSET), _outside, "personal entry")
 	eq(BBPaths.source_for(ASSET), _outside, "Godot uses it")
@@ -132,6 +132,22 @@ func test_personal_wins_over_shared() -> void:
 	BBPaths.choose_source(ASSET, ProjectSettings.globalize_path(SIBLING))
 	eq(BBPaths.read_local(ASSET), "", "a choice inside the project clears the personal one")
 	eq(BBPaths.source_for(ASSET), "fixtures/assets/crate.blend", "back to the shared one")
+	_cleanup()
+	done()
+
+
+func test_failed_shared_choice_preserves_personal_source() -> void:
+	_cleanup()
+	_make_outside()
+	write_file(ELSEWHERE, "")
+	BBPaths.choose_source(ASSET, _outside)
+	var blocked: String = ProjectSettings.globalize_path(BBPaths.override_path(ASSET))
+	# A directory at the marker path prevents creating the shared file on any platform.
+	DirAccess.make_dir_recursive_absolute(blocked)
+	eq(BBPaths.choose_source(ASSET, ProjectSettings.globalize_path(ELSEWHERE)), BBPaths.SourceChoice.FAILED, "error reaches caller")
+	eq(BBPaths.read_local(ASSET), _outside, "personal entry was not cleared")
+	eq(BBPaths.source_for(ASSET), _outside, "previous source still resolves")
+	DirAccess.remove_absolute(blocked)
 	_cleanup()
 	done()
 
@@ -205,7 +221,7 @@ func test_choose_in_models_folder_is_shared_relative() -> void:
 	_cleanup()
 	var picked: String = _library_file("props/crate_v2.blend")
 	BBPaths.set_models_folder(_library)
-	check(not BBPaths.choose_source(ASSET, picked), "inside the models folder it isn't personal")
+	eq(BBPaths.choose_source(ASSET, picked), BBPaths.SourceChoice.SHARED, "inside the models folder it is shared")
 	eq(BBPaths.read_override(ASSET), "models://props/crate_v2.blend", "relative to the folder in .bbsrc")
 	eq(BBPaths.read_local(ASSET), "", "nothing personal")
 	eq(BBPaths.source_for(ASSET), "models://props/crate_v2.blend", "Godot uses it")

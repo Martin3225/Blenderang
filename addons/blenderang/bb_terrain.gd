@@ -98,7 +98,7 @@ static func _bake_mesh(terrain: Node3D, lod: int) -> ArrayMesh:
 	var arrays: Array = baked.surface_get_arrays(0)
 	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	if vertices.size() > WARN_VERTICES:
-		push_warning("Blenderang: terrain has %d vertices, Blender will be slow. Lower %s." % [vertices.size(), SETTING_SPACING])
+		push_warning("Blenderang: terrain has %d vertices, Blender will be slow. Increase %s." % [vertices.size(), SETTING_SPACING])
 	var uvs: PackedVector2Array = PackedVector2Array()
 	uvs.resize(vertices.size())
 	for index: int in vertices.size():
@@ -155,7 +155,8 @@ static func _color_at(data: Object, position: Vector3, palette: PackedColorArray
 	var base: int
 	var overlay: int
 	var blend: float
-	if auto["enabled"] and Terrain3DUtil.is_auto(control):
+	# Terrain3D control-map layout (terrain_3d_util.h): bit 0 is the auto flag.
+	if auto["enabled"] and (control & 1) != 0:
 		var normal: Vector3 = data.call("get_normal", position)
 		var elevation: float = data.call("get_height", position)
 		# Same formula as the Terrain3D shader (auto_blend).
@@ -163,9 +164,9 @@ static func _color_at(data: Object, position: Vector3, palette: PackedColorArray
 		base = auto["base"]
 		overlay = auto["overlay"]
 	else:
-		base = Terrain3DUtil.get_base(control)
-		overlay = Terrain3DUtil.get_overlay(control)
-		blend = Terrain3DUtil.get_blend(control)
+		base = (control >> 27) & 0x1f
+		overlay = (control >> 22) & 0x1f
+		blend = (control >> 14) & 0xff
 	var color: Color = _pick(palette, base).lerp(_pick(palette, overlay), blend)
 	var tint: Color = data.call("get_color", position)
 	if not is_nan(tint.r):
@@ -246,7 +247,10 @@ static func _albedo_signature(terrain: Node3D, aabb: AABB) -> String:
 			var texture_asset: Object = assets.call("get_texture", id)
 			if texture_asset != null:
 				var albedo_texture: Texture2D = texture_asset.call("get_albedo_texture")
-				parts.append("%d:%s:%s" % [id, albedo_texture.resource_path if albedo_texture else "", texture_asset.call("get_albedo_color")])
+				var path: String = albedo_texture.resource_path if albedo_texture else ""
+				var source: String = path.get_slice("::", 0)
+				var modified: int = FileAccess.get_modified_time(source) if not source.is_empty() else 0
+				parts.append("%d:%s:%d:%s" % [id, path, modified, texture_asset.call("get_albedo_color")])
 	return _signature(parts)
 
 

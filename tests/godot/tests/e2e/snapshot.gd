@@ -17,7 +17,7 @@ static func snapshot(root: Node) -> Dictionary:
 	return result
 
 
-static func same(a: Dictionary, b: Dictionary) -> bool:
+static func same(a: Dictionary, b: Dictionary, offset: Vector3 = Vector3.ZERO) -> bool:
 	if a.get("class") != b.get("class") or a.get("src") != b.get("src"):
 		return false
 	var xa: Array = a.get("xform", [])
@@ -25,6 +25,9 @@ static func same(a: Dictionary, b: Dictionary) -> bool:
 	if xa.size() != xb.size():
 		return false
 	for index: int in xa.size():
-		if absf(float(xa[index]) - float(xb[index])) > 0.0005:
+		var expected: float = float(xa[index])
+		if index >= 9:
+			expected += offset[index - 9]
+		if absf(expected - float(xb[index])) > 0.0005:
 			return false
 	return true

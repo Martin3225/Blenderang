@@ -4,7 +4,8 @@
 
 1. Bump the version in both `addons/blenderang/plugin.cfg` and
    `tools/blenderang/blender_manifest.toml` (they must match).
-2. `python tests/run_tests.py` must pass; CI doesn't run tests (needs Godot + Blender).
+2. `python tests/run_tests.py --release` must pass (a skip fails it); CI doesn't run
+   tests (needs Godot + Blender).
 3. Commit, then `git tag vX.Y.Z` and push branch + tag to **both** remotes:
    `github` (public, triggers `.github/workflows/release.yml`) and `origin` (private Gitea mirror).
 4. The workflow builds `blenderang-godot-X.Y.Z.zip` and `blenderang-blender-X.Y.Z.zip`
@@ -19,5 +20,15 @@
   `addons/blenderang/bb_paths.gd` (Godot) and `tools/blenderang/bridge.py` (Blender).
   Change both and add tests on both sides (`tests/godot/tests/unit/test_paths.gd`,
   `tests/blender/test_build.py`).
-- `.pipeline/local/` (`sources.json`, `settings.json`) is personal, gitignored, and read by both sides.
+- The scene key (`<stem>-<md5(res:// scene path)[:8]>`) names every per-scene file in
+  `.pipeline/` and is also implemented twice: `BBManifest.scene_key` and `bridge.scene_key`.
+  Test vectors live on both sides; never key by file name alone.
+- `.pipeline/local/` (`sources.json`, `settings.json`) is personal, gitignored, and read by
+  both sides. Shared files (manifests, `.bbsrc`) never contain personal absolute paths.
+- Import from Blender is validate → three-way plan by `bb_id` against the baseline
+  (`<key>.last.json`) → one undo action. A Godot-only edit is never reverted, a malformed
+  manifest changes nothing, and removing a node never discards Godot-authored descendants.
+- Manifests and reload requests are published atomically (temp file + rename).
+- Terrain3D is optional: no parse-time references to its classes (`editor` suite smoke-tests
+  a clean install).
 - Code, comments, UI and docs are in English.

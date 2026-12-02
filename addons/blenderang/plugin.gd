@@ -25,10 +25,12 @@ enum Action {
 	SET_MODELS_FOLDER,
 	EXPORT_MANIFEST,
 	IMPORT_MANIFEST,
+	UPDATE_CUTSCENES,
 }
 
 var _menu: PopupMenu
 var _toolbar_button: Button
+var _progress: BBLaunchProgress
 var _context_menus: Array[EditorContextMenuPlugin] = []
 var _watch: Timer
 ## The last manifest content the plugin knows about (it wrote it itself, or
@@ -44,12 +46,13 @@ func _enter_tree() -> void:
 	_menu.add_separator("Advanced")
 	_menu.add_item("Mark selection as Blender-owned", Action.MARK_SELECTION)
 	_menu.add_item("Unmark selection", Action.UNMARK_SELECTION)
-	_menu.add_item("Mark all art instances in scene", Action.MARK_PROPS)
+	_menu.add_item("Auto-mark models and units", Action.MARK_PROPS)
 	_menu.add_item("Pick source .blend for selection…", Action.PICK_SOURCE)
 	_menu.add_item("Set models folder…", Action.SET_MODELS_FOLDER)
 	_menu.add_separator()
 	_menu.add_item("Export manifest only", Action.EXPORT_MANIFEST)
 	_menu.add_item("Load changes from Blender manually", Action.IMPORT_MANIFEST)
+	_menu.add_item("Update cutscene animations", Action.UPDATE_CUTSCENES)
 	_menu.id_pressed.connect(_on_action)
 	add_tool_submenu_item(MENU_NAME, _menu)
 
@@ -61,6 +64,10 @@ func _enter_tree() -> void:
 	_toolbar_button.pressed.connect(_on_toolbar_pressed)
 	add_control_to_container(CONTAINER_SPATIAL_EDITOR_MENU, _toolbar_button)
 
+	BBLaunchProgress.remove_leftovers()
+	_progress = BBLaunchProgress.new()
+	add_control_to_container(CONTAINER_TOOLBAR, _progress)
+
 	for slot: int in [
 		EditorContextMenuPlugin.CONTEXT_SLOT_SCENE_TABS,
 		EditorContextMenuPlugin.CONTEXT_SLOT_FILESYSTEM,
@@ -71,7 +78,7 @@ func _enter_tree() -> void:
 
 	_watch = Timer.new()
 	_watch.wait_time = WATCH_INTERVAL
-	_watch.timeout.connect(_poll_manifest)
+	_watch.timeout.connect(_poll)
 	add_child(_watch)
 	_watch.start()
 
@@ -79,6 +86,7 @@ func _enter_tree() -> void:
 	BBPaths.register_settings()
 
 	var filesystem: EditorFileSystem = EditorInterface.get_resource_filesystem()
+	filesystem.filesystem_changed.connect(BBPaths.forget_models_index)
 	filesystem.resources_reimporting.connect(_on_reimporting)
 	filesystem.resources_reimported.connect(_on_reimported)
 	EditorInterface.get_file_system_dock().files_moved.connect(_on_file_moved)
@@ -90,10 +98,14 @@ func _exit_tree() -> void:
 	remove_control_from_container(CONTAINER_SPATIAL_EDITOR_MENU, _toolbar_button)
 	_toolbar_button.queue_free()
 	_toolbar_button = null
+	remove_control_from_container(CONTAINER_TOOLBAR, _progress)
+	_progress.queue_free()
+	_progress = null
 	for menu: EditorContextMenuPlugin in _context_menus:
 		remove_context_menu_plugin(menu)
 	_context_menus.clear()
 	var filesystem: EditorFileSystem = EditorInterface.get_resource_filesystem()
+	filesystem.filesystem_changed.disconnect(BBPaths.forget_models_index)
 	filesystem.resources_reimporting.disconnect(_on_reimporting)
 	filesystem.resources_reimported.disconnect(_on_reimported)
 	EditorInterface.get_file_system_dock().files_moved.disconnect(_on_file_moved)
@@ -112,14 +124,20 @@ func _on_toolbar_pressed() -> void:
 ## Entry point from the context menus. A scene that isn't active in the
 ## editor is opened first, since the manifest and bb_id marks come from the open tree.
 func open_scene_in_blender(path: String) -> void:
-	var root: Node = EditorInterface.get_edited_scene_root()
-	if root == null or root.scene_file_path != path:
-		EditorInterface.open_scene_from_path(path)
-		root = EditorInterface.get_edited_scene_root()
-	if root == null or root.scene_file_path != path:
+	var root: Node = _open_scene(path)
+	if root == null:
 		push_error("Blenderang: could not open scene %s." % path)
 		return
 	_open_in_blender(root)
+
+
+func _open_scene(path: String) -> Node:
+	var root: Node = EditorInterface.get_edited_scene_root()
+	if root != null and root.scene_file_path == path:
+		return root
+	EditorInterface.open_scene_from_path(path)
+	root = EditorInterface.get_edited_scene_root()
+	return root if root != null and root.scene_file_path == path else null
 
 
 ## Entry point from the FileSystem context menu: the model's source .blend in
@@ -129,9 +147,27 @@ func open_source_in_blender(asset: String) -> void:
 	if stored.is_empty():
 		push_warning("Blenderang: %s has no source .blend." % asset)
 		return
+	if _blender_busy():
+		return
 	var source: String = BBPaths.absolute_source(stored)
-	if BBLauncher.launch_source(source, asset) == OK:
+	var status: String = BBLaunchProgress.new_status_path()
+	var pid: int = BBLauncher.launch_source(source, asset, status)
+	if pid > 0:
 		print("Blenderang: launching Blender with %s." % source)
+		_track(pid, status, source.get_file())
+
+
+## A second click while Blender is still starting would open a second Blender.
+func _blender_busy() -> bool:
+	if not _progress.is_busy():
+		return false
+	push_warning("Blenderang: Blender is still opening %s." % _progress.what())
+	return true
+
+
+func _track(pid: int, status: String, what: String) -> void:
+	if not status.is_empty():
+		_progress.track(pid, status, what)
 
 
 ## The FileSystem dock moved or renamed a file (one by one for a whole folder);
@@ -145,6 +181,10 @@ func _on_action(id: int) -> void:
 	if id == Action.SET_MODELS_FOLDER:
 		_set_models_folder()
 		return
+	if id == Action.UPDATE_CUTSCENES:
+		_update_cutscenes_in("res://")
+		EditorInterface.get_resource_filesystem().scan()
+		return
 	var root: Node = EditorInterface.get_edited_scene_root()
 	if root == null:
 		push_warning("Blenderang: no scene is open.")
@@ -155,9 +195,9 @@ func _on_action(id: int) -> void:
 		Action.MARK_SELECTION:
 			_mark(EditorInterface.get_selection().get_selected_nodes(), root)
 		Action.UNMARK_SELECTION:
-			_unmark(EditorInterface.get_selection().get_selected_nodes())
+			_unmark(EditorInterface.get_selection().get_selected_nodes(), root)
 		Action.MARK_PROPS:
-			_mark(_find_props(root), root)
+			_mark(BBOwnership.auto_mark_candidates(root), root)
 		Action.PICK_SOURCE:
 			_pick_source()
 		Action.EXPORT_MANIFEST:
@@ -166,24 +206,33 @@ func _on_action(id: int) -> void:
 			_import(root, false)
 
 
-## The whole Godot → Blender path in one click. On first use in a scene it
-## marks the art instances by itself, so nothing needs preparing.
+## The whole Godot → Blender path in one click.
 func _open_in_blender(root: Node) -> void:
-	var duplicates: Array[Node] = []
-	if BBOwnership.collect_ids(root, duplicates).is_empty():
-		_mark(_find_props(root), root)
-	if root.scene_file_path.is_empty():
-		push_warning("Blenderang: save the scene first, the manifest is named after it.")
+	if _blender_busy():
 		return
+	var error: String = _refresh_manifest(root)
+	if not error.is_empty():
+		push_warning("Blenderang: %s" % error)
+		return
+	var path: String = BBManifest.manifest_path(root)
+	var status: String = BBLaunchProgress.new_status_path()
+	var pid: int = BBLauncher.launch(ProjectSettings.globalize_path(path), status)
+	if pid > 0:
+		print("Blenderang: launching Blender with scene %s." % root.scene_file_path.get_file())
+		_track(pid, status, root.scene_file_path.get_file())
+
+
+## Refreshes both the manifest and the baseline without starting Blender.
+func _refresh_manifest(root: Node) -> String:
+	if root.scene_file_path.is_empty():
+		return "Save the scene first, the manifest is named after it."
+	_mark(BBOwnership.auto_mark_candidates(root), root)
 	# The bb_id marks must be on disk, otherwise the import wouldn't find them.
 	if EditorInterface.save_scene() != OK:
-		push_error("Blenderang: could not save the scene.")
-		return
-	var path: String = _export(root)
-	if path.is_empty():
-		return
-	if BBLauncher.launch(ProjectSettings.globalize_path(path)) == OK:
-		print("Blenderang: launching Blender with scene %s." % root.scene_file_path.get_file())
+		return "Could not save the scene."
+	if _export(root).is_empty():
+		return "Could not export the manifest."
+	return ""
 
 
 ## Sets the exact path to the source .blend of the selected asset. It's
@@ -218,7 +267,11 @@ func pick_source_for(asset: String) -> void:
 		dialog.current_path = ProjectSettings.globalize_path("res://" + BBPaths.expected_source_for(asset))
 	dialog.file_selected.connect(func(path: String) -> void:
 		dialog.queue_free()
-		var personal: bool = BBPaths.choose_source(asset, path)
+		var choice: BBPaths.SourceChoice = BBPaths.choose_source(asset, path)
+		if choice == BBPaths.SourceChoice.FAILED:
+			push_error("Blenderang: could not save %s as the source for %s." % [path, asset.get_file()])
+			return
+		var personal: bool = choice == BBPaths.SourceChoice.PERSONAL
 		EditorInterface.get_resource_filesystem().scan()
 		print("Blenderang: %s → %s%s" % [asset.get_file(), path, " (only for you)" if personal else ""])
 		if personal:
@@ -244,6 +297,8 @@ func _set_models_folder() -> void:
 		dialog.queue_free()
 		if BBPaths.set_models_folder(path):
 			print("Blenderang: models folder → %s (only for you)" % BBPaths.models_folder())
+		else:
+			push_error("Blenderang: could not save the models folder %s." % path)
 	)
 	dialog.canceled.connect(dialog.queue_free)
 	EditorInterface.get_base_control().add_child(dialog)
@@ -262,48 +317,59 @@ func _warn_personal_source(path: String) -> void:
 
 func _mark(nodes: Array[Node], root: Node) -> void:
 	var duplicates: Array[Node] = []
-	var taken: Dictionary = BBOwnership.collect_ids(root, duplicates)
+	var taken: Dictionary = BBOwnership.collect_ids(root, duplicates, BBApply.baseline_paths(root))
+	var candidates: Array[Node] = nodes.duplicate()
+	for duplicate: Node in duplicates:
+		if not candidates.has(duplicate):
+			candidates.append(duplicate)
 	var undo: EditorUndoRedoManager = get_undo_redo()
-	undo.create_action("Blenderang: mark nodes")
 	var marked: int = 0
-	for node: Node in nodes + duplicates:
-		if not node is Node3D:
+	for node: Node in candidates:
+		if node.owner != root or not node is Node3D:
 			continue
-		if BBOwnership.is_blender_owned(node) and not duplicates.has(node):
+		var needs_id: bool = not BBOwnership.is_blender_owned(node, root) or duplicates.has(node)
+		var was_unmarked: bool = node.has_meta(BBOwnership.META_UNMARKED)
+		if not needs_id and not was_unmarked:
 			continue
-		var id: String = BBOwnership.generate_id()
-		while taken.has(id):
-			id = BBOwnership.generate_id()
-		taken[id] = node
+		if marked == 0:
+			undo.create_action("Blenderang: mark nodes", UndoRedo.MERGE_DISABLE, root)
+		if needs_id:
+			var id: String = BBOwnership.generate_id()
+			while taken.has(id):
+				id = BBOwnership.generate_id()
+			taken[id] = node
+			_undo_meta(undo, node, BBOwnership.META_ID, id)
+		if was_unmarked:
+			_undo_meta(undo, node, BBOwnership.META_UNMARKED, null)
 		marked += 1
-		undo.add_do_method(node, &"set_meta", BBOwnership.META_ID, id)
-		undo.add_undo_method(node, &"remove_meta", BBOwnership.META_ID)
-	undo.commit_action()
-	print("Blenderang: marked %d nodes." % marked)
+	if marked > 0:
+		undo.commit_action()
+		print("Blenderang: marked %d nodes." % marked)
 
 
-func _unmark(nodes: Array[Node]) -> void:
+func _unmark(nodes: Array[Node], root: Node) -> void:
 	var undo: EditorUndoRedoManager = get_undo_redo()
-	undo.create_action("Blenderang: unmark nodes")
+	var changed: bool = false
 	for node: Node in nodes:
-		if not BBOwnership.is_blender_owned(node):
+		if node.owner != root or not node is Node3D:
 			continue
-		var id: String = BBOwnership.get_id(node)
-		undo.add_do_method(node, &"remove_meta", BBOwnership.META_ID)
-		undo.add_undo_method(node, &"set_meta", BBOwnership.META_ID, id)
-	undo.commit_action()
+		var had_id: bool = BBOwnership.is_blender_owned(node, root)
+		if not had_id and node.get_meta(BBOwnership.META_UNMARKED, false):
+			continue
+		if not changed:
+			undo.create_action("Blenderang: unmark nodes", UndoRedo.MERGE_DISABLE, root)
+			changed = true
+		if had_id:
+			_undo_meta(undo, node, BBOwnership.META_ID, null)
+		_undo_meta(undo, node, BBOwnership.META_UNMARKED, true)
+	if changed:
+		undo.commit_action()
 
 
-func _find_props(root: Node) -> Array[Node]:
-	var found: Array[Node] = []
-	var stack: Array[Node] = [root]
-	while not stack.is_empty():
-		var node: Node = stack.pop_back()
-		for child: Node in node.get_children():
-			stack.push_back(child)
-		if node != root and BBOwnership.is_auto_markable(node, root):
-			found.append(node)
-	return found
+func _undo_meta(undo: EditorUndoRedoManager, node: Node, key: StringName, value: Variant) -> void:
+	var previous: Variant = node.get_meta(key) if node.has_meta(key) else null
+	undo.add_do_method(node, &"set_meta", key, value)
+	undo.add_undo_method(node, &"set_meta", key, previous)
 
 
 func _export(root: Node) -> String:
@@ -327,9 +393,32 @@ func _on_reimporting(_resources: PackedStringArray) -> void:
 			_marks_before_reimport[root.scene_file_path] = BBOwnership.snapshot_marks(root)
 
 
-func _on_reimported(_resources: PackedStringArray) -> void:
+func _on_reimported(resources: PackedStringArray) -> void:
 	# The editor rebuilds the scenes only after this signal.
 	_restore_marks.call_deferred()
+	for path: String in resources:
+		_update_cutscene.call_deferred(path)
+
+
+func _update_cutscenes_in(folder: String) -> void:
+	var dir: DirAccess = DirAccess.open(folder)
+	if dir == null:
+		return
+	for file: String in dir.get_files():
+		_update_cutscene(folder.path_join(file))
+	for child: String in dir.get_directories():
+		if not child.begins_with(".") and not dir.is_link(child):
+			_update_cutscenes_in(folder.path_join(child))
+
+
+func _update_cutscene(path: String) -> void:
+	if path.get_extension().to_lower() not in ["glb", "gltf"] or not BBCutscene.is_cutscene(path):
+		return
+	var result: Dictionary = BBCutscene.update(path)
+	print("Blenderang: %s — wrote %d cutscene tracks, kept %d Godot tracks." %
+		[result["animation"], result["written"], result["kept"]])
+	for problem: String in result["problems"]:
+		push_warning("Blenderang: " + problem)
 
 
 func _restore_marks() -> void:
@@ -339,6 +428,52 @@ func _restore_marks() -> void:
 		if restored > 0:
 			print("Blenderang: restored marks on %d nodes in scene %s after reimport." % [restored, root.scene_file_path.get_file()])
 	_marks_before_reimport.clear()
+
+
+func _poll() -> void:
+	_poll_manifest()
+	_poll_reload_requests()
+
+
+func _poll_reload_requests() -> void:
+	var dir: DirAccess = DirAccess.open(BBManifest.PIPELINE_DIR)
+	if dir == null:
+		return
+	for file: String in dir.get_files():
+		if file.get_extension() != "reload":
+			continue
+		var path: String = BBManifest.PIPELINE_DIR.path_join(file)
+		var request: Dictionary = BBApply.read_json(path)
+		if request.has("error"):
+			continue
+		var scene: String = str(request.get("scene", ""))
+		var id: String = str(request.get("request", ""))
+		var error: String
+		if id.length() == 16 and id.is_valid_hex_number(false) \
+				and file == "%s.%s.reload" % [BBManifest.scene_key(scene), id]:
+			error = _reload_scene(scene)
+		else:
+			error = "Invalid reload request."
+		if error.is_empty():
+			if not dir.file_exists(file) or dir.remove(file) == OK:
+				continue
+			error = "Could not remove the reload request."
+		if dir.file_exists(file):
+			BBManifest.store(path, JSON.stringify({"scene": scene, "request": id, "error": error}))
+
+
+func _reload_scene(scene: String) -> String:
+	if not scene.begins_with("res://") or not ResourceLoader.exists(scene, "PackedScene"):
+		return "Scene not found: %s" % scene
+	var root: Node = _open_scene(scene)
+	if root == null:
+		return "Could not open scene %s." % scene
+	var path: String = BBManifest.manifest_path(root)
+	if FileAccess.file_exists(path) and FileAccess.get_md5(path) != FileAccess.get_md5(BBManifest.baseline_path(root)):
+		var error: String = _import(root, true)
+		if not error.is_empty():
+			return error
+	return _refresh_manifest(root)
 
 
 ## Changes from Blender load automatically: after "Send to Godot" Blender
@@ -353,31 +488,43 @@ func _poll_manifest() -> void:
 		return
 	var md5: String = FileAccess.get_md5(path)
 	if not _known_md5.has(path):
-		# A manifest from earlier that this editor session doesn't know about.
-		# Don't load it blindly, just remember it.
+		# A send may have arrived while Godot was closed. Leave it for manual import.
+		if md5 != FileAccess.get_md5(BBManifest.baseline_path(root)):
+			push_warning("Blenderang: pending changes for %s. Use \"Load changes from Blender manually\" to import them." % root.scene_file_path)
 		_known_md5[path] = md5
 		return
 	if _known_md5[path] == md5:
 		return
-	_known_md5[path] = md5
 	_import(root, true)
 
 
-func _import(root: Node, automatic: bool) -> void:
+func _import(root: Node, automatic: bool) -> String:
 	var path: String = BBManifest.manifest_path(root)
-	var manifest: Dictionary = BBApply.read_json(path)
-	if manifest.is_empty():
-		push_warning("Blenderang: manifest is missing, open the scene in Blender first.")
-		return
-	var baseline: Dictionary = BBApply.read_json(BBManifest.baseline_path(root))
+	var file: FileAccess = FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		var error: String = "Could not read manifest for %s: %s." % [root.scene_file_path, error_string(FileAccess.get_open_error())]
+		push_warning("Blenderang: " + error)
+		return error
+	var payload: String = file.get_as_text()
+	file.close()
+	_known_md5[path] = payload.md5_text()
+	var parsed: Variant = JSON.parse_string(payload)
+	var baseline_path: String = BBManifest.baseline_path(root)
+	var baseline: Dictionary = BBApply.read_json(baseline_path)
+	var manifest: Dictionary = parsed if parsed is Dictionary else {}
 	var plan: BBApply.Plan = BBApply.plan(root, manifest, baseline)
-	if plan.is_empty():
-		if not automatic and plan.unresolved.is_empty():
-			print("Blenderang: no changes.")
-	else:
-		BBApply.commit(root, BBApply.operations(root, plan), get_undo_redo())
-		BBManifest.store(BBManifest.baseline_path(root), JSON.stringify(manifest, "\t"))
-		_known_md5[path] = FileAccess.get_md5(path)
-		print("Blenderang: from Blender %s (Ctrl+Z to undo)" % plan.summary())
+	if not plan.rejected.is_empty():
+		var error: String = "Rejected manifest for %s: %s" % [root.scene_file_path, plan.rejected]
+		push_warning("Blenderang: " + error)
+		return error
+	var ops: Array[Dictionary] = BBApply.operations(root, plan)
+	BBApply.commit(root, ops, get_undo_redo())
+	if not ops.is_empty() or not plan.unresolved.is_empty():
+		print("Blenderang: from Blender %s%s" % [plan.summary(ops), " (Ctrl+Z to undo)" if not ops.is_empty() else ""])
+	elif not automatic:
+		print("Blenderang: no changes.")
 	for problem: String in plan.unresolved:
 		push_warning("Blenderang: %s" % problem)
+	if not BBManifest.store(baseline_path, payload):
+		return "Could not update the baseline for %s." % root.scene_file_path
+	return ""

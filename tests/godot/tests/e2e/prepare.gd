@@ -5,6 +5,7 @@ extends SceneTree
 ## nodes is recorded so the end can verify nothing else changed.
 
 const SCENE: String = "res://fixtures/scenes/basic.tscn"
+const CUTSCENE: String = "res://cutscenes/intro.tres"
 
 var _results: Array = []
 
@@ -21,17 +22,33 @@ func _run() -> void:
 	await process_frame
 
 	var taken: Dictionary = {}
-	for node: Node in root.find_children("*", "", true, false):
-		if BBOwnership.is_auto_markable(node, root):
-			BBOwnership.assign_id(node, taken)
-			taken[BBOwnership.get_id(node)] = node
-	_record("7 models marked", taken.size() == 7, str(taken.size()))
+	for node: Node in BBOwnership.auto_mark_candidates(root):
+		BBOwnership.assign_id(node, taken)
+		taken[BBOwnership.get_id(node)] = node
+	_record("7 models and 2 units marked", taken.size() == 9
+		and BBOwnership.is_unit(root.get_node("Building"), root)
+		and BBOwnership.is_unit(root.get_node("House"), root), str(taken.size()))
+
+	var animation: Animation = Animation.new()
+	var method: int = animation.add_track(Animation.TYPE_METHOD)
+	animation.track_set_path(method, ^"Cutscenes")
+	animation.track_insert_key(method, 0.5, {"method": &"cutscene_event", "args": []})
+	animation.set_meta("bb_cutscene_source", "res://cutscenes/intro.glb")
+	DirAccess.make_dir_recursive_absolute("res://cutscenes")
+	var saved: Error = ResourceSaver.save(animation, CUTSCENE)
+	# Referenced by path from the scene, not embedded into it.
+	animation.take_over_path(CUTSCENE)
+	_record("Godot-owned cutscene resource saved", saved == OK, error_string(saved))
+	var library: AnimationLibrary = AnimationLibrary.new()
+	library.add_animation(&"intro", animation)
+	var player: AnimationPlayer = root.get_node("Cutscenes")
+	player.add_animation_library(&"", library)
 
 	var packed: PackedScene = PackedScene.new()
 	packed.pack(root)
 	_record("scene saved", ResourceSaver.save(packed, SCENE) == OK, "")
 	var manifest: String = BBManifest.write(root)
-	_record("manifest written", manifest == "res://.pipeline/basic.json", manifest)
+	_record("manifest written", manifest == "res://.pipeline/basic-98ede406.json", manifest)
 
 	_write(out.path_join("startup_expr.py"),
 		BBLauncher.python_args(BBLauncher.startup_expression(ProjectSettings.globalize_path(manifest)))[1])

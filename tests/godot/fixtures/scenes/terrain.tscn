@@ -159,17 +159,17 @@ normal_texture = SubResource("ImageTexture_hhucm")
 mesh_list = Array[Terrain3DMeshAsset]([SubResource("Terrain3DMeshAsset_3m06j")])
 texture_list = Array[Terrain3DTextureAsset]([SubResource("Terrain3DTextureAsset_yi73d"), SubResource("Terrain3DTextureAsset_dfq51"), SubResource("Terrain3DTextureAsset_tcl1o")])
 
-[node name="TerrainScene" type="Node3D" unique_id=579884810]
+[node name="TerrainScene" type="Node3D" unique_id=1757378623]
 
-[node name="Nav" type="NavigationRegion3D" parent="." unique_id=984917708]
+[node name="Nav" type="NavigationRegion3D" parent="." unique_id=547851994]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 100, 5, 100)
 
-[node name="Terrain3D" type="Terrain3D" parent="Nav" unique_id=859308616]
+[node name="Terrain3D" type="Terrain3D" parent="Nav" unique_id=2073915643]
 data_directory = "res://fixtures/terrain_data"
 material = SubResource("Terrain3DMaterial_q5ape")
 assets = SubResource("Terrain3DAssets_csv21")
 top_level = true
 metadata/_edit_lock_ = true
 
-[node name="CrateOnHill" parent="Nav" unique_id=2066179488 instance=ExtResource("1_4mdgc")]
+[node name="CrateOnHill" parent="Nav" unique_id=1447543118 instance=ExtResource("1_4mdgc")]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 28, 15, 28)

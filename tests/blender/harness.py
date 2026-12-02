@@ -15,6 +15,8 @@ import unittest
 import bpy
 from mathutils import Vector
 
+from blenderang import bridge
+
 PROJECT = ""
 ASSETS = ""
 PIPELINE = ""
@@ -71,7 +73,7 @@ class BridgeCase(unittest.TestCase):
     # ------------------------------------------------------------------ helpers
 
     def manifest_path(self, scene: str = "basic") -> str:
-        return os.path.join(PIPELINE, scene + ".json")
+        return bridge.manifest_path_for(PROJECT, "res://fixtures/scenes/%s.tscn" % scene)
 
     def read_manifest(self, scene: str = "basic") -> dict:
         with open(self.manifest_path(scene), encoding="utf-8") as handle:

@@ -1,10 +1,12 @@
 """Building the scene in Blender from the manifest (Godot → Blender)."""
 
 import base64
+import json
 import math
 import os
 import re
 import shutil
+import struct
 
 import bpy
 
@@ -14,6 +16,8 @@ from harness import ASSETS, BridgeCase, godot_to_blender_point
 import harness
 
 MODELS = ("Barrel", "Character", "Crate", "Detached", "Helmet", "InRotated", "Tower")
+PARTS = ("Chimney", "Decoration", "Keg")
+UNITS = ("Building", "House")
 
 
 def write_source(asset: str, collection_name: str) -> str:
@@ -34,10 +38,22 @@ class BuildSceneTest(BridgeCase):
         self.assertEqual(scene.name, "basic")
         self.assertEqual(bpy.data.filepath, "")
 
-    def test_models_are_in_layout(self):
+    def test_scene_keys_match_godot(self):
+        for level, key in (
+            ("res://fixtures/scenes/basic.tscn", "basic-98ede406"),
+            ("res://levels/a/main.tscn", "main-5149175d"),
+            ("res://levels/b/main.tscn", "main-f9a78def"),
+            ("res://úrovně/hrad.tscn", "hrad-5fa54ad2"),
+        ):
+            with self.subTest(level=level):
+                self.assertEqual(bridge.scene_key(level), key)
+                self.assertEqual(bridge.manifest_path_for(harness.PROJECT, level),
+                                 os.path.join(harness.PIPELINE, key + ".json"))
+
+    def test_models_units_and_parts_are_in_layout(self):
         self.open_scene()
         names = sorted(o.name for o in bpy.data.collections[bridge.COLL_LAYOUT].objects)
-        self.assertEqual(names, list(MODELS))
+        self.assertEqual(names, sorted(MODELS + UNITS + PARTS))
 
     def test_models_at_godot_world_positions(self):
         self.open_scene()
@@ -55,10 +71,10 @@ class BuildSceneTest(BridgeCase):
         self.open_scene()
         self.assertAlmostEqual(bpy.data.objects["Crate"].matrix_world.to_euler().z, math.radians(30), places=4)
 
-    def test_every_model_is_visible_exactly_once(self):
+    def test_each_asset_is_visible_exactly_once(self):
         scene = self.open_scene()
         scene_objects = set(scene.objects)
-        for name in MODELS:
+        for name in MODELS + PARTS:
             source = bpy.data.objects[name].instance_collection
             self.assertIsNotNone(source, "%s has no geometry" % name)
             meshes = [o for o in source.all_objects if o.type == "MESH"]
@@ -93,11 +109,88 @@ class BuildSceneTest(BridgeCase):
         self.open_scene()
         locked = self.collection_objects(bridge.COLL_LOCKED)
         names = {o.name for o in locked}
-        for name in ("Player", "Building", "Spawn", "Sun", "Sphere"):
+        for name in ("Player", "Spawn", "Sun", "Sphere"):
             self.assertIn(name, names)
-        building = bpy.data.objects["Building"]
-        self.assertTrue(any(c.type == "MESH" for c in building.children_recursive), "Building without a mesh")
-        self.assertVectorAlmostEqual(building.matrix_world.translation, godot_to_blender_point(-10, 0, -10))
+        self.assertTrue(any(obj.type == "MESH" for obj in locked))
+
+    def test_unit_owns_only_its_geometry_and_instances_it(self):
+        scene = self.open_scene()
+        for name, mesh, position in (("Building", "Mesh", (-10, 0, -10)),
+                                     ("House", "Floor", (8, 0, 8))):
+            unit = scene.objects[name]
+            self.assertEqual(unit.get(bridge.P_KIND), "unit")
+            self.assertEqual(unit.instance_type, "COLLECTION")
+            self.assertVectorAlmostEqual(unit.matrix_world.translation, godot_to_blender_point(*position))
+            geometry = unit.instance_collection
+            self.assertNotIn(geometry, scene.collection.children_recursive)
+            self.assertFalse(set(geometry.objects) & set(scene.objects))
+            self.assertEqual([o.name for o in geometry.objects if o.type == "MESH"], [mesh])
+            top = next(o for o in geometry.objects if o.parent is None)
+            self.assertTrue(top.matrix_basis.is_identity)
+            # Only the unit shows axes; the importer's empties would be huge.
+            self.assertTrue(all(o.hide_viewport for o in geometry.objects if o.type == "EMPTY"), name)
+            self.assertNotIn(name, bpy.data.collections[bridge.COLL_LOCKED].objects)
+
+    def test_selecting_a_part_selects_its_unit_so_moving_it_moves_the_unit(self):
+        scene = self.open_scene()
+        view_layer = bpy.context.view_layer
+        house, keg, chimney = (scene.objects[name] for name in ("House", "Keg", "Chimney"))
+        for obj in scene.objects:
+            obj.select_set(False)
+        keg.select_set(True)
+        view_layer.objects.active = keg
+        view_layer.update()
+        self.assertTrue(house.select_get(), "the unit is selected with its part")
+        self.assertIs(view_layer.objects.active, keg, "the part stays active for its Tab menu")
+        house_start = house.matrix_world.translation.copy()
+        keg_start = keg.matrix_world.translation.copy()
+        chimney_start = chimney.matrix_world.translation.copy()
+        bpy.ops.transform.translate(value=(1, 0, 0))
+        view_layer.update()
+        for obj, start in ((house, house_start), (keg, keg_start), (chimney, chimney_start)):
+            self.assertVectorAlmostEqual(obj.matrix_world.translation - start, (1, 0, 0), msg=obj.name)
+
+    def test_parts_are_locked_and_parented_at_their_manifest_positions(self):
+        scene = self.open_scene()
+        for name, unit, position in (("Decoration", "Building", (-10, 3, -10)),
+                                      ("Keg", "House", (9, 0, 7)), ("Chimney", "House", (8, 2, 8))):
+            part = scene.objects[name]
+            self.assertEqual(part.get(bridge.P_KIND), "part")
+            self.assertNotIn(bridge.P_ID, part)
+            self.assertEqual(part.get(bridge.P_UNIT), scene.objects[unit][bridge.P_ID])
+            self.assertEqual(part.parent, scene.objects[unit])
+            for channel in (part.lock_location, part.lock_rotation, part.lock_scale):
+                self.assertEqual(tuple(channel), (True, True, True), name)
+            self.assertVectorAlmostEqual(part.matrix_world.translation, godot_to_blender_point(*position), msg=name)
+
+    def test_top_level_model_and_part_do_not_follow_a_moved_unit(self):
+        manifest = self.read_manifest()
+        detached = self.entry(manifest, "Detached")
+        detached.update(path="House/Detached", parent="House", top_level=True)
+        next(part for part in self.entry(manifest, "House")["parts"] if part["name"] == "Keg")["top_level"] = True
+        self.write_manifest(manifest)
+        scene = self.open_scene()
+        detached, keg, chimney = (scene.objects[name] for name in ("Detached", "Keg", "Chimney"))
+        for obj in (detached, keg):
+            self.assertIsNone(obj.parent)
+        scene.objects["House"].select_set(False)
+        keg.select_set(True)
+        bpy.context.view_layer.update()
+        self.assertFalse(scene.objects["House"].select_get(), "selecting a detached part must not select the unit")
+        start = {obj.name: obj.matrix_world.translation.copy() for obj in (detached, keg, chimney)}
+
+        scene.objects["House"].location.x += 3
+        bpy.context.view_layer.update()
+        for obj in (detached, keg, chimney):
+            self.assertVectorAlmostEqual(obj.matrix_world.translation - start[obj.name],
+                                         (3 if obj == chimney else 0, 0, 0), msg=obj.name)
+
+    def test_in_place_build_replaces_unit_geometry(self):
+        scene = self.open_scene()
+        for _ in range(2):
+            bridge.build(scene, self.manifest_path())
+        self.assertEqual(sorted(c.name for c in bpy.data.collections if c.name.startswith("BB_Unit_")),
+                         ["BB_Unit_id_building", "BB_Unit_id_house"])
 
     def test_context_is_selectable_but_locked(self):
         self.open_scene()
@@ -114,9 +207,11 @@ class BuildSceneTest(BridgeCase):
         self.write_manifest(manifest)
         self.open_scene()
         building = bpy.data.objects["Building"]
-        self.assertEqual(building.type, "MESH")
-        self.assertEqual(len(building.data.vertices), 8)
-        self.assertEqual(tuple(building.lock_location), (True, True, True))
+        box, = building.instance_collection.objects
+        self.assertEqual(box.type, "MESH")
+        self.assertEqual(len(box.data.vertices), 8)
+        self.assertEqual(box.display_type, "WIRE")
+        self.assertEqual(tuple(building.lock_location), (False, False, False))
 
     def test_library_source_is_linked_for_all_instances(self):
         source = write_source("crate.blend", "crate")
@@ -128,6 +223,30 @@ class BuildSceneTest(BridgeCase):
         self.assertIsNotNone(collection.library)
         self.assertTrue(bridge._same_file(bpy.path.abspath(collection.library.filepath), source))
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_TIER), "library")
+
+    def test_instances_show_only_what_the_glb_contains(self):
+        # A source keeping a character next to the crate it exports; crate.glb has
+        # a single node named "crate", like Blender names it after the object.
+        collection = bpy.data.collections.new("crate")
+        for name in ("crate", "character_body"):
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            collection.objects.link(bpy.data.objects.new(name, mesh))
+        bpy.data.libraries.write(os.path.join(harness.ASSETS, "crate.blend"), {collection}, fake_user=True)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        scene = self.open_scene()
+        shown = {bpy.data.objects[n].instance_collection for n in ("Crate", "InRotated", "Decoration")}
+        self.assertEqual(len(shown), 1, "one view shared by all instances, parts included")
+        view = shown.pop()
+        self.assertEqual([o.name for o in view.objects], ["crate"])
+        self.assertTrue(all(o.library is not None for o in view.objects), "the source's own objects, linked")
+        self.assertNotIn(view, scene.collection.children_recursive)
+        self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_TIER), "library")
+        with self.assertRaisesRegex(bridge.BridgeError, "already has a source"):
+            bridge.promote_to_library(bpy.data.objects["Crate"], harness.PROJECT)
+        bridge.build(scene, self.manifest_path())
+        self.assertEqual(len([c for c in bpy.data.collections if c.name.startswith("BB_View_")]), 1,
+                         "a rebuild doesn't leave old views behind")
 
     def test_terrain_is_real_mesh_in_world_space(self):
         if not os.path.exists(self.manifest_path("terrain")):
@@ -142,16 +261,80 @@ class BuildSceneTest(BridgeCase):
         self.assertVectorAlmostEqual(bpy.data.objects["CrateOnHill"].matrix_world.translation,
                                      godot_to_blender_point(128, 20, 128))
 
-    def test_reload_rebuilds_from_manifest(self):
-        self.open_scene()
-        bpy.data.objects["Crate"].location.x += 50
-        self.assertEqual(bpy.ops.bb.rebuild(), {"FINISHED"})
-        self.assertVectorAlmostEqual(bpy.data.objects["Crate"].matrix_world.translation,
-                                     godot_to_blender_point(2, 0, 3))
-
-    def test_panel_lists_all_models(self):
+    def test_panel_lists_models_and_parts_but_not_units(self):
         scene = self.open_scene()
-        self.assertEqual([o.name for o in bridge.scene_models(scene)], list(MODELS))
+        self.assertEqual([o.name for o in bridge.scene_assets(scene)], sorted(MODELS + PARTS))
+
+
+class ReloadTest(BridgeCase):
+    def request_reload(self):
+        scene = self.open_scene()
+        scene.objects["Crate"].location.x += 50
+        bpy.context.view_layer.update()
+        self.assertEqual(bpy.ops.bb.rebuild(), {"FINISHED"})
+        self.assertFalse(bpy.ops.bb.rebuild.poll(), "cannot start a second reload while waiting")
+        path, _, _ = blenderang._RELOAD_REQUEST
+        self.assertEqual(os.path.dirname(path), harness.PIPELINE)
+        match = re.fullmatch(r"basic-98ede406\.([0-9a-f]{16})\.reload", os.path.basename(path))
+        self.assertIsNotNone(match)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), {"scene": self.read_manifest()["scene"], "request": match.group(1)})
+        self.assertEqual(blenderang._poll_reload(), 0.25)
+        self.assertAlmostEqual(scene.objects["Crate"].matrix_world.translation.x, 52.0)
+        return path
+
+    def test_reload_rebuilds_when_godot_removes_request(self):
+        path = self.request_reload()
+        manifest = self.read_manifest()
+        self.entry(manifest, "Crate")["xform"][9] = 3
+        self.write_manifest(manifest)
+        os.remove(path)
+        self.assertIsNone(blenderang._poll_reload())
+        self.assertTrue(bpy.ops.bb.rebuild.poll())
+        self.assertVectorAlmostEqual(bpy.data.objects["Crate"].matrix_world.translation,
+                                     godot_to_blender_point(3, 0, 3))
+
+    def test_reload_error_is_shown_and_removed_without_rebuilding(self):
+        path = self.request_reload()
+        with open(path, encoding="utf-8") as handle:
+            response = json.load(handle)
+        response["error"] = "Cannot save the scene"
+        bridge.save_manifest(path, response)
+        self.assertIsNone(blenderang._poll_reload())
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(blenderang._OPEN_ERROR["message"], "Cannot save the scene")
+        self.assertAlmostEqual(bpy.context.scene.objects["Crate"].matrix_world.translation.x, 52.0)
+        self.open_scene()
+        self.assertEqual(blenderang._OPEN_ERROR["message"], "")
+
+    def test_reload_times_out_and_removes_the_request(self):
+        path = self.request_reload()
+        self.assertIsNone(blenderang._poll_reload(now=float("inf")))
+        self.assertFalse(os.path.exists(path))
+        self.assertIn("Godot didn't answer within 30 s", blenderang._OPEN_ERROR["message"])
+        self.assertAlmostEqual(bpy.context.scene.objects["Crate"].matrix_world.translation.x, 52.0)
+
+    def test_cancelling_one_request_does_not_complete_another_clients_reload(self):
+        first_path = self.request_reload()
+        first = blenderang._RELOAD_REQUEST
+        # A different Blender process has independent pending state. Both publish
+        # to the same project directory for the same scene.
+        blenderang._RELOAD_REQUEST = None
+        blenderang._start_reload(bpy.context.scene)
+        second = blenderang._RELOAD_REQUEST
+        try:
+            self.assertNotEqual(first_path, second[0])
+            blenderang._RELOAD_REQUEST = first
+            blenderang._cancel_reload()
+            self.assertFalse(os.path.exists(first_path))
+            self.assertTrue(os.path.isfile(second[0]))
+            blenderang._RELOAD_REQUEST = second
+            self.assertEqual(blenderang._poll_reload(), 0.25)
+            self.assertAlmostEqual(bpy.context.scene.objects["Crate"].matrix_world.translation.x, 52.0)
+        finally:
+            for pending in (first, second):
+                blenderang._RELOAD_REQUEST = pending
+                blenderang._cancel_reload()
 
 
 class SourceResolutionTest(BridgeCase):
@@ -186,6 +369,36 @@ class SourceResolutionTest(BridgeCase):
         self.open_scene()
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), "fixtures/assets/crate.blend")
 
+    def test_blender_ignores_a_manifest_source_hint_and_resolves_the_personal_choice(self):
+        reported = write_source("../other.blend", "crate")
+        self.addCleanup(os.remove, reported)
+        manifest = self.read_manifest()
+        self.entry(manifest, "Crate").update(src_blend="fixtures/other.blend", tier="library")
+        self.write_manifest(manifest)
+        crate = self.open_scene().objects["Crate"]
+        self.assertIsNone(crate.instance_collection.library, "a manifest hint alone cannot link a source")
+
+        personal = write_source("../personal.blend", "crate")
+        self.addCleanup(os.remove, personal)
+        bridge._write_local(harness.PROJECT, self.CRATE, personal)
+        crate = self.open_scene().objects["Crate"]
+        self.assertTrue(bridge._same_file(crate.instance_collection.library.filepath, personal))
+
+    def test_send_does_not_publish_a_personal_source_without_a_shared_entry(self):
+        personal = write_source("../personal.blend", "crate")
+        self.addCleanup(os.remove, personal)
+        bridge._write_local(harness.PROJECT, self.CRATE, personal)
+        manifest = self.read_manifest()
+        scene = self.open_scene()
+        self.assertEqual(scene.objects["Crate"].get(bridge.P_TIER), "library")
+        manifest["nodes"].remove(self.entry(manifest, "Crate"))
+        self.write_manifest(manifest)
+
+        self.assertEqual(bridge.export(scene)["added"], 1)
+        added = self.entry(self.read_manifest(), "Crate")
+        self.assertNotIn("src_blend", added)
+        self.assertNotEqual(added.get("tier"), "library")
+
 
 class ResilienceTest(BridgeCase):
     """One broken file must not crash building the whole scene."""
@@ -195,9 +408,8 @@ class ResilienceTest(BridgeCase):
         with open(os.path.join(harness.PROJECT, manifest["context_glb"]), "wb") as handle:
             handle.write(b"glTF\x02\x00\x00\x00\x10\x01\x00\x00")   # like an empty export from the editor
         scene = self.open_scene()
-        self.assertTrue(scene.get(bridge.S_MANIFEST), "the scene finished building")
-        self.assertEqual(bpy.data.objects["Building"].type, "MESH")
-        self.assertEqual(len(bpy.data.objects["Building"].data.vertices), 8)
+        self.assertTrue(scene.get(bridge.S_SCENE), "the scene finished building")
+        self.assertEqual(bpy.data.objects["Building"].instance_collection.objects[0].display_type, "WIRE")
         self.assertTrue(any("context" in w for w in scene[bridge.S_WARNINGS]), list(scene[bridge.S_WARNINGS]))
         self.assertFalse([o for o in scene.objects if not o.users_collection or
                           not {c.name for c in o.users_collection} & {bridge.COLL_LAYOUT, bridge.COLL_LOCKED}],
@@ -207,10 +419,28 @@ class ResilienceTest(BridgeCase):
         with open(os.path.join(harness.ASSETS, "tower.glb"), "wb") as handle:
             handle.write(b"not a glb")
         scene = self.open_scene()
-        self.assertTrue(scene.get(bridge.S_MANIFEST))
+        self.assertTrue(scene.get(bridge.S_SCENE))
         self.assertIsNone(bpy.data.objects["Tower"].instance_collection, "a broken asset stays an empty axis")
         self.assertIsNotNone(bpy.data.objects["Crate"].instance_collection, "the other models are fine")
         self.assertTrue(any("Tower" in w for w in scene[bridge.S_WARNINGS]), list(scene[bridge.S_WARNINGS]))
+
+    def test_malformed_glb_node_table_shows_the_full_linked_collection(self):
+        write_source("crate.blend", "crate")
+        glb = os.path.join(harness.ASSETS, "crate.glb")
+        asset = "res://fixtures/assets/crate.glb"
+        for payload in ([], {"nodes": None}, {"nodes": {"crate_body": {}}}, {"asset": {"version": "2.0"}}):
+            with self.subTest(payload=payload):
+                data = json.dumps(payload).encode("utf-8")
+                data += b" " * (-len(data) % 4)
+                with open(glb, "wb") as handle:
+                    handle.write(struct.pack("<4sIII4s", b"glTF", 2, 20 + len(data), len(data), b"JSON") + data)
+                self.assertIsNone(bridge.glb_node_names(glb))
+                scene = self.open_scene()
+                collection = scene.objects["Crate"].instance_collection
+                self.assertIsNotNone(collection.library)
+                self.assertEqual({obj.name for obj in collection.all_objects}, {"crate_body"})
+                self.assertTrue(any(asset in warning and "full source collection" in warning
+                                    for warning in scene[bridge.S_WARNINGS]))
 
     def test_clean_build_has_no_warnings(self):
         scene = self.open_scene()
@@ -229,17 +459,55 @@ class OpenFailureTest(BridgeCase):
     def test_unreadable_manifest_is_reported_and_kept_for_the_panel(self):
         with open(self.manifest_path(), "w", encoding="utf-8") as handle:
             handle.write("{")
-        with self.assertRaisesRegex(RuntimeError, "basic.json is not valid JSON"):
+        with self.assertRaisesRegex(RuntimeError, r"basic-98ede406\.json is not valid JSON"):
             bpy.ops.bb.open_from_godot(filepath=self.manifest_path())
         self.assertIn("not valid JSON", blenderang._OPEN_ERROR["message"], "the panel shows it")
         self._restore()
         self.open_scene()
         self.assertEqual(blenderang._OPEN_ERROR["message"], "", "a successful open clears it")
 
+    def test_old_manifest_requires_updating_both_integrations(self):
+        manifest = self.read_manifest()
+        manifest["format"] = 1
+        self.write_manifest(manifest)
+        with self.assertRaisesRegex(bridge.BridgeError, "Godot plugin and Blender extension together"):
+            bridge.load_manifest(self.manifest_path())
+
+    def status(self) -> str:
+        """Where the startup Python reports to Godot (export_manifests.gd); the
+        harness removes the personal folder before each test."""
+        path = os.path.join(harness.PIPELINE, "local", "launch.startup.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return path
+
+    def read_status(self) -> dict:
+        with open(self.status(), encoding="utf-8") as handle:
+            return json.load(handle)
+
     def test_startup_python_reports_a_missing_manifest(self):
-        startup = self.startup_python().replace("basic.json", "missing.json")
+        self.status()
+        startup = self.startup_python().replace(os.path.basename(self.manifest_path()), "missing.json")
         with self.assertRaisesRegex(RuntimeError, "Blenderang: manifest does not exist: .*missing.json"):
             exec(startup, {})
+        status = self.read_status()
+        self.assertEqual(status["state"], "error")
+        self.assertIn("manifest does not exist", status["phase"], "Godot shows why")
+
+    def test_startup_python_reports_progress_to_godot(self):
+        path = self.status()
+        written = []
+        publish = bridge.write_status
+        self.addCleanup(setattr, bridge, "write_status", publish)
+        bridge.write_status = lambda target, status: (written.append(dict(status)), publish(target, status))
+        exec(self.startup_python(), {})
+        models = sum(1 for entry in self.read_manifest()["nodes"] if entry.get("owner") == "blender")
+        phases = [status["phase"] for status in written]
+        self.assertEqual(phases[0], "Loading the level")
+        self.assertEqual({(s["phase"], s["total"]) for s in written[1:]}, {("Placing models", models)})
+        self.assertEqual(self.read_status(), {"state": "done", "phase": ""})
+        self.assertFalse([name for name in os.listdir(os.path.dirname(path)) if name.endswith(".tmp")])
+        bpy.ops.bb.open_from_godot(filepath=self.manifest_path())
+        self.assertEqual(len(written), len(phases), "opening without Godot reports nothing")
 
     def test_startup_python_without_the_extension(self):
         startup = self.startup_python()
@@ -264,10 +532,23 @@ class DetailTest(BridgeCase):
 
     def test_godot_context_detail_names_the_godot_node(self):
         self.open_scene()
-        mesh = next(c for c in bpy.data.objects["Building"].children_recursive if c.type == "MESH")
-        kind, rows = bridge.describe(mesh)
+        kind, rows = bridge.describe(bpy.data.objects["Sphere"])
         self.assertEqual(kind, "godot")
-        self.assertEqual(dict(rows)["Godot node"], "Building")
+        self.assertEqual(dict(rows)["Godot node"], "Logic/Floating/Sphere")
+
+    def test_unit_and_part_details(self):
+        scene = self.open_scene()
+        kind, rows = bridge.describe(scene.objects["House"])
+        self.assertEqual(kind, "unit")
+        self.assertEqual(dict(rows), {"Godot node": "House", "Scene": "fixtures/scenes/house.tscn", "Type": "StaticBody3D"})
+        kind, rows = bridge.describe(scene.objects["Keg"])
+        self.assertEqual(kind, "part")
+        self.assertEqual(dict(rows)["Godot node"], "House/Keg")
+        self.assertEqual(dict(rows)["Asset"], "fixtures/assets/barrel.fbx")
+        self.assertEqual(bridge.unit_of(scene, scene.objects["Keg"]), scene.objects["House"])
+        for name, has_pie in (("Keg", True), ("House", False)):
+            bpy.context.view_layer.objects.active = scene.objects[name]
+            self.assertEqual(bpy.ops.bb.model_pie.poll(), has_pie)
 
     def test_helper_detail(self):
         self.open_scene()
@@ -287,6 +568,17 @@ class HierarchyTest(BridgeCase):
         bridge.export(bpy.context.scene)
         sent = self.entry(self.read_manifest(), "Helmet")["xform"]
         self.assertAlmostEqual(sent[9], 7.0, places=4, msg="moving the parent is sent for the child too")
+
+    def test_layout_parent_can_be_across_unmarked_ancestors(self):
+        manifest = self.read_manifest()
+        helmet = self.entry(manifest, "Helmet")
+        helmet["parent"] = "Character/Socket/Nested"
+        helmet["path"] = helmet["parent"] + "/Helmet"
+        self.write_manifest(manifest)
+        scene = self.open_scene()
+        self.assertEqual(scene.objects["Helmet"].parent, scene.objects["Character"])
+        self.assertVectorAlmostEqual(scene.objects["Helmet"].matrix_world.translation,
+                                     godot_to_blender_point(5, 1.8, -2))
 
     def test_empties_are_about_one_metre(self):
         self.open_scene()
@@ -316,15 +608,17 @@ class ChooseSourceTest(BridgeCase):
         source = self.shared()
         self.addCleanup(os.remove, source)
         scene = self.open_scene()
-        path, personal = bridge.choose_source(scene, self.CRATE, source)
-        self.assertEqual((path, personal), ("fixtures/shared_props.blend", False))
+        self.assertEqual(bpy.ops.bb.choose_source(name="Decoration", filepath=source), {"FINISHED"})
         with open(os.path.join(harness.ASSETS, "crate.glb.bbsrc"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), "fixtures/shared_props.blend", "Godot reads the same file")
-        for name in ("Crate", "InRotated", "Detached"):
+        for name in ("Crate", "InRotated", "Detached", "Decoration"):
             obj = bpy.data.objects[name]
             self.assertEqual(obj.get(bridge.P_TIER), "library", name)
             self.assertIsNotNone(obj.instance_collection.library, name)
         self.assertEqual(bridge.source_choice(harness.PROJECT, self.CRATE), "shared")
+        self.assertEqual(bpy.ops.bb.clear_source(name="Decoration"), {"FINISHED"})
+        self.assertEqual(scene.objects["Decoration"].get(bridge.P_TIER), "none")
+        self.assertEqual(scene.objects["Crate"].get(bridge.P_TIER), "none")
 
     def test_source_outside_project_is_personal(self):
         source = self.outside()
@@ -347,7 +641,9 @@ class ChooseSourceTest(BridgeCase):
         scene = self.open_scene()
         bridge.choose_source(scene, self.CRATE, shared)
         bridge.choose_source(scene, self.CRATE, personal)
-        bpy.ops.bb.rebuild()
+        self.assertEqual(bpy.ops.bb.rebuild(), {"FINISHED"})
+        os.remove(blenderang._RELOAD_REQUEST[0])
+        self.assertIsNone(blenderang._poll_reload())
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), personal)
         self.assertTrue(os.path.exists(os.path.join(harness.ASSETS, "crate.glb.bbsrc")), "the others' shared choice stays")
 
@@ -425,7 +721,8 @@ class ModelsFolderTest(BridgeCase):
         self.assertIsNotNone(crate.instance_collection.library)
         self.assertEqual(bpy.data.objects["Tower"].get(bridge.P_TIER), "none", "no tower.blend in the folder")
         self.assertEqual(dict(bridge.describe(crate)[1])["Source"], "props/Crate.blend (models folder)")
-        bpy.ops.bb.rebuild()
+        self.assertIs(bpy.data.objects["Decoration"].instance_collection, crate.instance_collection)
+        self.open_scene()
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), "models://props/Crate.blend", "kept after rebuild")
         self.assertEqual(list(bpy.context.scene[bridge.S_WARNINGS]), [])
 
@@ -437,7 +734,7 @@ class ModelsFolderTest(BridgeCase):
         bridge.set_models_folder(scene, folder)
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), "models://fixtures/assets/crate.blend")
         write_source("crate.blend", "crate")
-        bpy.ops.bb.rebuild()
+        self.open_scene()
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), "fixtures/assets/crate.blend")
 
     def test_ambiguous_name_warns(self):
@@ -446,7 +743,7 @@ class ModelsFolderTest(BridgeCase):
         self.library_source(folder, "a/crate.blend")
         scene = self.open_scene()
         bridge.set_models_folder(scene, folder)
-        bpy.ops.bb.rebuild()
+        self.open_scene()
         self.assertEqual(bpy.data.objects["Crate"].get(bridge.P_SRC_BLEND), "models://a/crate.blend")
         warnings = list(bpy.context.scene[bridge.S_WARNINGS])
         self.assertEqual(len(warnings), 1, warnings)
@@ -522,11 +819,13 @@ class TerrainMaterialTest(BridgeCase):
 class FilterTest(BridgeCase):
     def test_filter_by_name_path_and_asset(self):
         scene = self.open_scene()
-        models = bridge.scene_models(scene)
-        names = lambda text: [o.name for o in bridge.filter_models(models, text)]
-        self.assertEqual(names(""), list(MODELS))
-        self.assertEqual(names("tow"), ["Tower"], "part of the name")
+        assets = bridge.scene_assets(scene)
+        names = lambda text: [o.name for o in bridge.filter_assets(assets, text)]
+        self.assertEqual(names(""), sorted(MODELS + PARTS))
+        self.assertEqual(names("chim"), ["Chimney"], "part of the name")
+        self.assertEqual(names("tow"), ["Chimney", "Tower"], "both occurrences of tower.glb")
         self.assertEqual(names("ROTATED"), ["Detached", "InRotated"], "Godot path, case-insensitive")
-        self.assertEqual(names("crate.glb"), ["Crate", "Detached", "Helmet", "InRotated"], "asset name")
+        self.assertEqual(names("crate.glb"), ["Crate", "Decoration", "Detached", "Helmet", "InRotated"], "asset name")
         self.assertEqual(names("crate rotated"), ["Detached", "InRotated"], "several words = all of them")
+        self.assertEqual(names("house"), ["Chimney", "Keg"], "parts match the unit's Godot path")
         self.assertEqual(names("nothing like this"), [])

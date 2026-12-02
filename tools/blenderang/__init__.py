@@ -1,6 +1,6 @@
 """Blenderang: lay out Godot scenes and edit their models in Blender.
 
-Two modes:
+Three modes:
 
 * **Scene**: Blender opened from Godot. The layout is built from the manifest
   and nothing is saved; the .tscn is the source of truth. "Send to Godot"
@@ -8,21 +8,28 @@ Two modes:
 * **Source editing**: the .blend of one asset is open. Locked context from the
   scene surrounds it, and saving regenerates the .glb. "Save and return to
   scene" rebuilds the scene from the manifest.
+* **Cutscene**: a shared .blend owns motion; the level is only locked display
+  context. Saving exports the animation sources for Godot.
 """
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
+import secrets
 import textwrap
+import time
 import traceback
 
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper, ImportHelper
+from mathutils import Matrix
 
 from . import bridge
+from . import cutscene
 
 
 def _report(operator: bpy.types.Operator, error: Exception) -> set[str]:
@@ -33,6 +40,9 @@ def _report(operator: bpy.types.Operator, error: Exception) -> set[str]:
 # Why the last opening of a scene from Godot failed, for the panel: the popup
 # goes away, and the failed scene leaves an empty file behind.
 _OPEN_ERROR = {"message": ""}
+_RELOAD_REQUEST: tuple[str, str, float] | None = None
+_RELOAD_TIMEOUT = 30.0
+_RELOAD_INTERVAL = 0.25
 
 
 def _open_scene(manifest: str) -> None:
@@ -43,7 +53,7 @@ def _open_scene(manifest: str) -> None:
         with bpy.context.temp_override(**bridge.ui_context()):
             scene = bpy.context.scene
             bridge.build(scene, manifest)
-            scene.name = os.path.splitext(os.path.basename(manifest))[0]
+            scene.name = os.path.splitext(os.path.basename(scene[bridge.S_SCENE]))[0]
     except Exception as error:   # noqa: BLE001 — any failure must reach the user, not only the console
         _OPEN_ERROR["message"] = _open_failure(manifest, error)
         if not bpy.app.background:
@@ -128,12 +138,17 @@ class BB_OT_open_from_godot(bpy.types.Operator):
     bl_options = {"INTERNAL"}
 
     filepath: StringProperty(subtype="FILE_PATH")
+    # Where to report how far the opening got (BBLaunchProgress in Godot).
+    status: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self, context: bpy.types.Context) -> set[str]:
+        bridge.track_progress(self.status)
         try:
             _open_scene(self.filepath)
         except bridge.BridgeError as error:
             return _report(self, error)
+        finally:
+            bridge.track_progress("")
         return {"FINISHED"}
 
 
@@ -156,17 +171,269 @@ class BB_OT_export_manifest(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _start_reload(scene: bpy.types.Scene) -> None:
+    global _RELOAD_REQUEST
+    collection = cutscene.collection_for(scene)
+    if collection is not None:
+        root = bridge.file_root()
+        if not root:
+            raise bridge.BridgeError("Could not locate the Godot project for this cutscene.")
+        level = str(collection[bridge.C_CUTSCENE])
+        manifest_path = bridge.manifest_path_for(root, level)
+        os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
+    else:
+        manifest_path = bridge.stored_manifest_path(scene)
+        level = scene[bridge.S_SCENE]
+    request = secrets.token_hex(8)
+    path = "%s.%s.reload" % (os.path.splitext(manifest_path)[0], request)
+    bridge.save_manifest(path, {"scene": level, "request": request})
+    _RELOAD_REQUEST = path, manifest_path, time.monotonic() + _RELOAD_TIMEOUT
+    if not bpy.app.timers.is_registered(_poll_reload):
+        bpy.app.timers.register(_poll_reload, first_interval=_RELOAD_INTERVAL)
+    _OPEN_ERROR["message"] = ""
+
+
+def _cancel_reload() -> None:
+    global _RELOAD_REQUEST
+    if _RELOAD_REQUEST is not None:
+        path, _, _ = _RELOAD_REQUEST
+        _RELOAD_REQUEST = None
+        with suppress(OSError):
+            os.remove(path)
+
+
+def _poll_reload(now: float | None = None) -> float | None:
+    global _RELOAD_REQUEST
+    if _RELOAD_REQUEST is None:
+        return None
+    path, manifest, deadline = _RELOAD_REQUEST
+    try:
+        with open(path, encoding="utf-8") as handle:
+            response = json.load(handle)
+        error = str(response.get("error", "")) if isinstance(response, dict) else ""
+    except FileNotFoundError:
+        _RELOAD_REQUEST = None
+        scene = bpy.context.scene
+        collection = cutscene.collection_for(scene)
+        if collection is not None:
+            _load_cutscene_context(scene, bridge.file_root(), collection)
+        else:
+            # _open_scene stores the error in the panel if the refreshed build fails.
+            with suppress(bridge.BridgeError):
+                _open_scene(manifest)
+        return None
+    except (OSError, ValueError) as failure:
+        error = "Cannot read Godot's reload reply: %s" % failure
+    if not error and (time.monotonic() if now is None else now) < deadline:
+        return _RELOAD_INTERVAL
+    _cancel_reload()
+    _OPEN_ERROR["message"] = error or "Godot didn't answer within 30 s; is the Godot editor running with Blenderang enabled?"
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+    return None
+
+
 class BB_OT_rebuild(bpy.types.Operator):
-    """Reload the scene from Godot's last manifest; unsent changes are discarded"""
+    """Ask Godot to save and export the current scene, then rebuild it here. Unsent changes are discarded"""
 
     bl_idname = "bb.rebuild"
     bl_label = "Reload from Godot"
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return _RELOAD_REQUEST is None and (
+            bool(context.scene.get(bridge.S_SCENE)) or
+            (cutscene.collection_for(context.scene) is not None and bool(bridge.file_root()))
+        )
+
     def execute(self, context: bpy.types.Context) -> set[str]:
         try:
-            _open_scene(bridge.stored_manifest_path(context.scene))
-        except bridge.BridgeError as error:
+            _start_reload(context.scene)
+        except (bridge.BridgeError, OSError, ValueError, KeyError) as error:
+            _OPEN_ERROR["message"] = str(error)
             return _report(self, error)
+        return {"FINISHED"}
+
+
+class BB_OT_new_cutscene(bpy.types.Operator):
+    """Create and open a shared Blender file that exports motion for this level"""
+
+    bl_idname = "bb.new_cutscene"
+    bl_label = "New cutscene…"
+
+    name: StringProperty(name="Name", options={"SKIP_SAVE"})
+    filepath: StringProperty(name="Blend file", subtype="FILE_PATH", options={"SKIP_SAVE"})
+    asset: StringProperty(name="Godot asset", options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return bool(context.scene.get(bridge.S_SCENE))
+
+    def _defaults(self, scene: bpy.types.Scene) -> tuple[str, str, str]:
+        root = str(scene[bridge.S_ROOT])
+        name = self.name.strip() or scene.name + "_cutscene"
+        folder = bridge.models_folder(root) or root
+        return name, os.path.join(folder, "cutscenes", name + ".blend"), "res://cutscenes/%s.glb" % name
+
+    def invoke(self, context: bpy.types.Context, _event: bpy.types.Event) -> set[str]:
+        if not self.name:
+            self.name = self._defaults(context.scene)[0]
+        return context.window_manager.invoke_props_dialog(self, width=480)
+
+    def draw(self, context: bpy.types.Context) -> None:
+        _, filepath, asset = self._defaults(context.scene)
+        self.layout.prop(self, "name")
+        self.layout.prop(self, "filepath", placeholder=filepath)
+        self.layout.prop(self, "asset", placeholder=asset)
+
+    @staticmethod
+    def _check_animation_target(asset: str, target: str) -> None:
+        path = os.path.splitext(target)[0] + ".tres"
+        if not os.path.lexists(path):
+            return
+        with open(path, encoding="utf-8") as handle:
+            header = handle.readline().strip()
+            if header.startswith("[gd_resource ") and 'type="Animation"' in header.split():
+                # Subresource metadata does not identify the output Animation.
+                if any(line.strip() == "[resource]" for line in handle):
+                    for line in handle:
+                        key, _, value = line.partition("=")
+                        if key.strip() != "metadata/bb_cutscene_source":
+                            continue
+                        try:
+                            if json.loads(value) == asset:
+                                return
+                        except json.JSONDecodeError:
+                            pass
+                        break
+        raise bridge.BridgeError("The existing %s is not a Blenderang cutscene for %s." %
+                                 (os.path.splitext(asset)[0] + ".tres", asset))
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        scene = context.scene
+        root = str(scene[bridge.S_ROOT])
+        name, default_path, default_asset = self._defaults(scene)
+        filepath = os.path.abspath(bpy.path.abspath(self.filepath or default_path))
+        asset = self.asset or default_asset
+        target = bridge.asset_abs(root, asset)
+        try:
+            level = str(scene[bridge.S_SCENE])
+            if name in (".", "..") or "/" in name or "\\" in name:
+                raise bridge.BridgeError("Enter a single name for the cutscene.")
+            if not filepath.lower().endswith(".blend") or os.path.exists(filepath):
+                raise bridge.BridgeError("Pick a new .blend file: %s" % filepath)
+            if not asset.lower().endswith(".glb") or asset != bridge.res_path(root, target):
+                raise bridge.BridgeError("Pick a res:// path to a .glb inside the Godot project.")
+            if os.path.exists(target):
+                raise bridge.BridgeError("Pick a new .glb file: %s" % asset)
+            self._check_animation_target(asset, target)
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            bpy.ops.wm.read_homefile(use_empty=True)
+            with bpy.context.temp_override(**bridge.ui_context()):
+                scene = bpy.context.scene
+                scene.name = name
+                scene.render.fps = 24
+                scene.render.fps_base = 1.0
+                scene.frame_start, scene.frame_end = 1, 120
+                scene.frame_set(1)
+                collection = bpy.data.collections.new(name)
+                scene.collection.children.link(collection)
+                collection[bridge.C_CUTSCENE] = level
+                bridge.set_export_target(collection, target, root, filepath)
+                bridge.activate_collection(bpy.context.view_layer, collection)
+                # The exporter already points at the destination relative to the new file.
+                bpy.ops.wm.save_as_mainfile(filepath=filepath, relative_remap=False)
+        except (bridge.BridgeError, OSError, RuntimeError, ValueError, KeyError) as error:
+            return _report(self, error)
+        if not bpy.app.background:
+            bpy.app.timers.register(_show_panel, first_interval=0.1)
+        return {"FINISHED"}
+
+
+class BB_OT_animate(bpy.types.Operator):
+    """Make or select the motion control for the selected level object"""
+
+    bl_idname = "bb.animate"
+    bl_label = "Animate"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return (context.mode == "OBJECT" and cutscene.collection_for(context.scene) is not None
+                and cutscene.preview_for(context.active_object) is not None)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        try:
+            obj = cutscene.animate(cutscene.collection_for(context.scene), cutscene.preview_for(context.active_object))
+        except (bridge.BridgeError, OSError, ValueError) as error:
+            return _report(self, error)
+        for other in context.selected_objects:
+            other.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        return {"FINISHED"}
+
+
+def _cutscene_paths(_operator: bpy.types.Operator, context: bpy.types.Context, query: str) -> list[str]:
+    collection = cutscene.collection_for(context.scene)
+    if collection is None:
+        return []
+    try:
+        return sorted(entry["path"] for entry in cutscene.manifest_entries(collection)
+                      if query.casefold() in entry["path"].casefold())
+    except (bridge.BridgeError, OSError, ValueError):
+        return []
+
+
+class BB_OT_bind_cutscene(bpy.types.Operator):
+    """Use the active Blender object to animate a node in the Godot level"""
+
+    bl_idname = "bb.bind_cutscene"
+    bl_label = "Bind to Godot node…"
+    bl_options = {"UNDO"}
+
+    path: StringProperty(name="Godot node", search=_cutscene_paths, search_options={"SUGGESTION"},
+                         options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        obj = context.active_object
+        preview = bridge.context_collection()
+        return (context.mode == "OBJECT" and cutscene.collection_for(context.scene) is not None
+                and obj is not None and obj.library is None
+                and (preview is None or obj.name not in preview.all_objects))
+
+    def invoke(self, context: bpy.types.Context, _event: bpy.types.Event) -> set[str]:
+        self.path = str(context.active_object.get(cutscene.P_NODE, ""))
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        try:
+            cutscene.bind(cutscene.collection_for(context.scene), context.active_object, self.path)
+        except (bridge.BridgeError, OSError, ValueError) as error:
+            return _report(self, error)
+        return {"FINISHED"}
+
+
+class BB_OT_unbind_cutscene(bpy.types.Operator):
+    """Remove the Godot binding without deleting the object or its animation"""
+
+    bl_idname = "bb.unbind_cutscene"
+    bl_label = "Unbind"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        collection = cutscene.collection_for(context.scene)
+        obj = context.active_object
+        return (context.mode == "OBJECT" and collection is not None and obj is not None
+                and obj.name in collection.all_objects and bool(obj.get(cutscene.P_NODE)))
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        cutscene.unbind(cutscene.collection_for(context.scene), context.active_object)
         return {"FINISHED"}
 
 
@@ -181,7 +448,7 @@ class BB_OT_promote_source(bpy.types.Operator):
     @classmethod
     def description(cls, context: bpy.types.Context, properties: bpy.types.OperatorProperties) -> str:
         obj = _target(context, properties.name)
-        if obj is None or bridge.P_SRC not in obj:
+        if not bridge.is_asset_instance(obj):
             return cls.__doc__
         target = bridge.new_source(context.scene.get(bridge.S_ROOT, ""), str(obj[bridge.P_SRC]))
         if target.startswith(bridge.MODELS_PREFIX):
@@ -190,7 +457,7 @@ class BB_OT_promote_source(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _target(context, self.name)
-        if obj is None or obj.get(bridge.P_TIER) != "none":
+        if not bridge.is_asset_instance(obj) or obj.get(bridge.P_TIER) != "none":
             return _report(self, bridge.BridgeError("select a model that is only a .glb preview"))
         root = context.scene.get(bridge.S_ROOT, "")
         try:
@@ -211,15 +478,39 @@ class BB_OT_edit_source(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _target(context, self.name)
-        if obj is None or obj.get(bridge.P_TIER) != "library":
+        if not bridge.is_asset_instance(obj) or obj.get(bridge.P_TIER) != "library":
             return _report(self, bridge.BridgeError("the model has no source .blend; make one first"))
         try:
-            source = bridge.begin_edit(context.scene, obj)
+            source = bridge.begin_edit(context.scene, obj, _view_region(context))
         except bridge.BridgeError as error:
             return _report(self, error)
         # The scene isn't saved anywhere; the changes are already in the manifest.
         bpy.ops.wm.open_mainfile(filepath=source, load_ui=False)
         return {"FINISHED"}
+
+
+def _view_region(context: bpy.types.Context) -> bpy.types.RegionView3D | None:
+    """The 3D view the edit starts from: the operator's own (pie menu, sidebar),
+    otherwise the first one in the window."""
+    space = context.space_data
+    if space is None or space.type != "VIEW_3D":
+        area = bridge.ui_context().get("area")
+        space = area.spaces.active if area is not None else None
+    return space.region_3d if space is not None else None
+
+
+def _restore_view(view: dict) -> None:
+    """Points the 3D view of the opened source as ``view`` (``bridge.take_edit_view``)."""
+    area = bridge.ui_context().get("area")
+    if area is None:
+        return
+    space = area.spaces.active
+    space.clip_end = max(space.clip_end, 20000.0)
+    region_3d = space.region_3d
+    region_3d.view_perspective = view["perspective"]
+    # The matrix setter derives the orbit point from the current distance.
+    region_3d.view_distance = view["distance"]
+    region_3d.view_matrix = Matrix(view["matrix"])
 
 
 class BB_OT_choose_source(bpy.types.Operator, ImportHelper):
@@ -241,7 +532,7 @@ class BB_OT_choose_source(bpy.types.Operator, ImportHelper):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _target(context, self.name)
-        if obj is None or bridge.P_ID not in obj:
+        if not bridge.is_asset_instance(obj):
             return _report(self, bridge.BridgeError("select a model"))
         try:
             path, personal = bridge.choose_source(context.scene, str(obj.get(bridge.P_SRC, "")), self.filepath)
@@ -300,7 +591,7 @@ class BB_OT_clear_source(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         obj = _target(context, self.name)
-        if obj is None or bridge.P_ID not in obj:
+        if not bridge.is_asset_instance(obj):
             return _report(self, bridge.BridgeError("select a model"))
         bridge.clear_source(context.scene, str(obj.get(bridge.P_SRC, "")))
         return {"FINISHED"}
@@ -336,7 +627,7 @@ class BB_OT_set_models_folder(bpy.types.Operator):
 
 
 class BB_OT_select_model(bpy.types.Operator):
-    """Select the model and frame it in the view"""
+    """Select the object and frame it in the view"""
 
     bl_idname = "bb.select_model"
     bl_label = "Select model"
@@ -370,7 +661,11 @@ class BB_MT_model_pie(bpy.types.Menu):
             pie.operator(BB_OT_clear_source.bl_idname, icon="X").name = obj.name
         else:
             pie.separator()
-        pie.separator()
+        unit = bridge.unit_of(context.scene, obj)
+        if unit is None:
+            pie.separator()
+        else:
+            pie.operator(BB_OT_select_model.bl_idname, text="Select unit", icon="RESTRICT_SELECT_OFF").name = unit.name
         if obj.get(bridge.P_TIER) == "library":
             pie.operator(BB_OT_edit_source.bl_idname, text="Edit model", icon="EDITMODE_HLT").name = obj.name
         else:
@@ -388,8 +683,8 @@ class BB_OT_model_pie(bpy.types.Operator):
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
         obj = context.active_object
-        return (obj is not None and bridge.P_ID in obj and context.mode == "OBJECT"
-                and context.scene.get(bridge.S_MANIFEST) is not None)
+        return (bridge.is_asset_instance(obj) and context.mode == "OBJECT"
+                and context.scene.get(bridge.S_SCENE) is not None)
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         bpy.ops.wm.call_menu_pie(name=BB_MT_model_pie.bl_idname)
@@ -410,12 +705,15 @@ class BB_OT_open_source(bpy.types.Operator):
     filepath: StringProperty(subtype="FILE_PATH")
     asset: StringProperty()
     root: StringProperty(subtype="DIR_PATH")
+    status: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         try:
             source = bridge.begin_source_edit(self.root, self.asset, self.filepath)
         except bridge.BridgeError as error:
             return _report(self, error)
+        if self.status:
+            bridge.write_status(self.status, {"state": "running", "phase": "Opening %s" % os.path.basename(source)})
         bpy.ops.wm.open_mainfile(filepath=source, load_ui=False)
         return {"FINISHED"}
 
@@ -428,8 +726,7 @@ class BB_OT_return_to_scene(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        session = bridge.edit_session()
-        return session is not None and bool(session["manifest"])
+        return bridge.edit_session() is not None
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         session = bridge.edit_session()
@@ -641,7 +938,7 @@ class BB_OT_link(bpy.types.Operator):
 
 
 class BB_OT_auto_export(bpy.types.Operator):
-    """Export the models of this .blend into the Godot project on every save.
+    """Export the models or cutscene into the Godot project on every save.
     Stored in the .blend, so it's the same for everyone"""
 
     bl_idname = "bb.auto_export"
@@ -655,12 +952,17 @@ class BB_OT_auto_export(bpy.types.Operator):
         return bool(bridge.file_root())
 
     def execute(self, context: bpy.types.Context) -> set[str]:
-        bridge.set_auto_export(self.enable)
+        if cutscene.collection_for(context.scene) is not None:
+            # Collection properties are glTF scene extras. Blender 5.3 tries to
+            # animate scalar extras there via KHR_animation_pointer and fails.
+            context.scene[bridge.C_AUTO] = self.enable
+        else:
+            bridge.set_auto_export(self.enable)
         return {"FINISHED"}
 
 
 class BB_OT_export_now(bpy.types.Operator):
-    """Export the models of this .blend into the Godot project now, without saving"""
+    """Export the models or cutscene into the Godot project now, without saving"""
 
     bl_idname = "bb.export_now"
     bl_label = "Export now"
@@ -671,8 +973,16 @@ class BB_OT_export_now(bpy.types.Operator):
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         root = bridge.file_root()
+        collection = cutscene.collection_for(context.scene)
         # Paths typed into the exporters' own File Path count, as on save.
         bridge.sync_export_paths(root)
+        if collection is not None:
+            try:
+                cutscene.export(context.scene, collection)
+            except (bridge.BridgeError, OSError, RuntimeError) as error:
+                return _report(self, error)
+            self.report({"INFO"}, "Exported cutscene: %s" % collection.name)
+            return {"FINISHED"}
         count = bridge.export_models(root)
         bridge.forget_models_index()
         if not count:
@@ -733,12 +1043,24 @@ class BB_Preferences(bpy.types.AddonPreferences):
 
 # --------------------------------------------------------------- handlers
 
+def _load_cutscene_context(scene: bpy.types.Scene, root: str, collection: bpy.types.Collection) -> None:
+    if not root:
+        return
+    try:
+        with bpy.context.temp_override(**bridge.ui_context()):
+            cutscene.build_context(scene, root, collection)
+    except (bridge.BridgeError, OSError, RuntimeError, ValueError) as error:
+        _OPEN_ERROR["message"] = str(error)
+        print("Blenderang:", error)
+
+
 
 @persistent
 def _on_load_post(_: object) -> None:
     bridge.forget_models_index()
     _SHOWN.update(model="", over="")
     _OPEN_ERROR["message"] = ""   # a failed build sets it again after its read_homefile
+    _cancel_reload()   # a file switch also removes the nonpersistent poll timer
     session = bridge.edit_session() or bridge.take_opened_source()
     if session is not None and session["asset"]:
         scene = bpy.context.scene
@@ -760,9 +1082,17 @@ def _on_load_post(_: object) -> None:
         bridge.localize_export_paths(root)
         bridge.remember_asset_uids(root)
         bridge.apply_modifiers_by_default()
-    if session is not None and session["manifest"]:
+    scene = bpy.context.scene
+    collection = cutscene.collection_for(scene)
+    if collection is not None:
+        _load_cutscene_context(scene, root, collection)
+        return
+    if session is not None and session.get("scene"):
         with bpy.context.temp_override(**bridge.ui_context()):
             bridge.build_context(session)
+        view = bridge.take_edit_view()
+        if view is not None:
+            _restore_view(view)
 
 
 @persistent
@@ -773,11 +1103,26 @@ def _on_save_pre(filepath: str, *_: object) -> None:
     if root:
         # Relative to where the file is being saved (Save As may move it).
         bridge.sync_export_paths(root, filepath)
+    scene = bpy.context.scene
+    collection = cutscene.collection_for(scene)
+    if collection is not None and bridge.gltf_exporter(collection) is not None:
+        cutscene.setup_export(scene, collection)
 
 
 @persistent
 def _on_save_post(_: object, *__: object) -> None:
     root = bridge.file_root()
+    scene = bpy.context.scene
+    collection = cutscene.collection_for(scene)
+    if collection is not None:
+        if root:
+            try:
+                cutscene.export(scene, collection, on_save=True)
+            except (bridge.BridgeError, OSError, RuntimeError) as error:
+                _OPEN_ERROR["message"] = str(error)
+                print("Blenderang:", error)
+            _load_cutscene_context(scene, root, collection)
+        return
     if root:
         bridge.export_models(root, on_save=True)
     # A newly saved .blend may be the source Godot finds by name.
@@ -788,10 +1133,19 @@ def _on_save_post(_: object, *__: object) -> None:
             bridge.build_context(session)
 
 
+@persistent
+def _on_depsgraph_update(scene: bpy.types.Scene, _: object) -> None:
+    # Selection changes reach Python only here; scenes not from Godot are left alone.
+    view_layer = bpy.context.view_layer
+    if scene.get(bridge.S_SCENE) and view_layer is not None:
+        bridge.select_units_of_parts(scene, view_layer)
+
+
 _HANDLERS = (
     (bpy.app.handlers.load_post, _on_load_post),
     (bpy.app.handlers.save_pre, _on_save_pre),
     (bpy.app.handlers.save_post, _on_save_post),
+    (bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update),
 )
 
 
@@ -807,9 +1161,13 @@ class BB_PT_panel(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         session = bridge.edit_session()
         root = bridge.file_root()
+        collection = cutscene.collection_for(context.scene)
+        if collection is not None:
+            self._draw_cutscene(context, collection, root)
+            return
         if root:
             self._draw_file(context, session, root)
-        elif context.scene.get(bridge.S_MANIFEST):
+        elif context.scene.get(bridge.S_SCENE):
             self._draw_scene(context)
         else:
             self._draw_unbound(context)
@@ -818,10 +1176,15 @@ class BB_PT_panel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
         layout.label(text="Scene: %s" % scene.name, icon="SCENE_DATA")
-        send = layout.row()
-        send.scale_y = 1.6
-        send.operator(BB_OT_export_manifest.bl_idname, icon="EXPORT")
-        layout.operator(BB_OT_rebuild.bl_idname, icon="FILE_REFRESH")
+        actions = layout.row(align=True)
+        actions.scale_y = 1.6
+        actions.operator(BB_OT_export_manifest.bl_idname, icon="EXPORT")
+        actions.operator(BB_OT_rebuild.bl_idname, icon="FILE_REFRESH")
+        layout.operator(BB_OT_new_cutscene.bl_idname, icon="FILE_NEW")
+        if _RELOAD_REQUEST is not None:
+            layout.label(text="Waiting for Godot…", icon="TIME")
+        if _OPEN_ERROR["message"]:
+            self._draw_open_error(context, "Reload from Godot failed:")
 
         warnings = list(scene.get(bridge.S_WARNINGS, []))
         if warnings:
@@ -832,18 +1195,19 @@ class BB_PT_panel(bpy.types.Panel):
                 box.label(text=message)
 
         box = layout.box()
-        models = bridge.scene_models(scene)
-        shown = bridge.filter_models(models, scene.bb_model_filter)
+        assets = bridge.scene_assets(scene)
+        shown = bridge.filter_assets(assets, scene.bb_model_filter)
         header = box.row()
-        header.label(text="Models", icon="OUTLINER_COLLECTION")
-        header.label(text="%d of %d" % (len(shown), len(models)) if len(shown) != len(models) else str(len(models)))
+        header.label(text="Models and parts", icon="OUTLINER_COLLECTION")
+        header.label(text="%d of %d" % (len(shown), len(assets)) if len(shown) != len(assets) else str(len(assets)))
         box.prop(scene, "bb_model_filter", text="", icon="VIEWZOOM")
         if not shown:
             box.label(text="Nothing matches the search.")
         for obj in shown:
             row = box.row(align=True)
+            label = str(obj[bridge.P_PATH]) if obj.get(bridge.P_KIND) == "part" else obj.name
             pick = row.operator(
-                BB_OT_select_model.bl_idname, text=obj.name, emboss=obj == context.active_object,
+                BB_OT_select_model.bl_idname, text=label, emboss=obj == context.active_object,
                 icon="LINKED" if obj.get(bridge.P_TIER) == "library" else "FILE_3D",
             )
             pick.name = obj.name
@@ -851,7 +1215,7 @@ class BB_PT_panel(bpy.types.Panel):
                 row.operator(BB_OT_edit_source.bl_idname, text="Edit", icon="EDITMODE_HLT").name = obj.name
             else:
                 row.operator(BB_OT_choose_source.bl_idname, text="Pick source", icon="FILEBROWSER").name = obj.name
-        if any(o.get(bridge.P_TIER) != "library" for o in models):
+        if any(o.get(bridge.P_TIER) != "library" for o in assets):
             box.label(text="Without a source, a model is only a .glb preview.", icon="INFO")
 
         folder = bridge.models_folder(scene.get(bridge.S_ROOT, ""))
@@ -864,13 +1228,7 @@ class BB_PT_panel(bpy.types.Panel):
     def _draw_unbound(self, context: bpy.types.Context) -> None:
         layout = self.layout
         if _OPEN_ERROR["message"]:
-            error = layout.box()
-            error.alert = True
-            error.label(text="Opening from Godot failed:", icon="ERROR")
-            # Labels don't wrap; roughly the characters that fit the sidebar.
-            width = max(20, int(context.region.width / (8 * context.preferences.system.ui_scale)))
-            for line in textwrap.wrap(_OPEN_ERROR["message"], width):
-                error.label(text=line)
+            self._draw_open_error(context, "Opening from Godot failed:")
         layout.label(text="Open a scene from Godot with the Blender button.", icon="INFO")
         box = layout.box()
         if not bpy.data.filepath:
@@ -913,21 +1271,9 @@ class BB_PT_panel(bpy.types.Panel):
             back.operator(BB_OT_return_to_scene.bl_idname, icon="LOOP_BACK")
         else:
             layout.label(text="File: %s" % os.path.basename(bpy.data.filepath), icon="FILE_BLEND")
-        on = bridge.auto_export()
-        row = layout.row(align=True)
-        row.scale_y = 1.3
-        row.operator(
-            BB_OT_auto_export.bl_idname, depress=on,
-            icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
-        ).enable = not on
-        row.operator(BB_OT_export_now.bl_idname, icon="EXPORT")
-        column = layout.column(align=True)
-        column.label(text="Ctrl+S saves and exports to Godot" if on else "Saving doesn't export",
-                     icon="CHECKMARK" if on else "INFO")
-        column.label(text="The switch is saved in the .blend, for everyone.")
-        column.label(text="Project: %s" % root)
+        self._draw_export_controls(bridge.auto_export(), root)
         if session is not None:
-            column.label(text="The surrounding scene is only for reference and isn't saved.")
+            layout.label(text="The surrounding scene is only for reference and isn't saved.")
 
         box = layout.box()
         box.label(text="Models (collections with an exporter)", icon="OUTLINER_COLLECTION")
@@ -950,6 +1296,62 @@ class BB_PT_panel(bpy.types.Panel):
         with context.temp_override(collection=shown):
             settings.template_collection_exporters()
         _draw_limit(settings, shown)
+
+    def _draw_export_controls(self, on: bool, root: str) -> None:
+        row = self.layout.row(align=True)
+        row.scale_y = 1.3
+        row.operator(
+            BB_OT_auto_export.bl_idname, depress=on,
+            icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
+        ).enable = not on
+        row.operator(BB_OT_export_now.bl_idname, icon="EXPORT")
+        self.layout.label(text="Project: %s" % (root or "not found"))
+
+    def _draw_cutscene(self, context: bpy.types.Context, collection: bpy.types.Collection, root: str) -> None:
+        layout = self.layout
+        level = str(collection[bridge.C_CUTSCENE])
+        asset = str(collection.get(bridge.C_ASSET, ""))
+        layout.label(text="Cutscene: %s" % collection.name, icon="ACTION")
+        layout.label(text="Level: %s" % level, icon="SCENE_DATA")
+        layout.label(text="Source: %s" % (asset or "No export path"), icon="EXPORT")
+        if asset:
+            layout.label(text="Animation: %s.tres" % os.path.splitext(asset)[0])
+        self._draw_export_controls(context.scene.get(bridge.C_AUTO, True), root)
+        has_context = bridge.context_collection() is not None
+        label = "Reload level from Godot" if has_context else "Load level from Godot"
+        layout.operator(BB_OT_rebuild.bl_idname, text=label, icon="FILE_REFRESH")
+        if _RELOAD_REQUEST is not None:
+            layout.label(text="Waiting for Godot…", icon="TIME")
+        if _OPEN_ERROR["message"]:
+            self._draw_open_error(context, "Cutscene problem:")
+        elif not root:
+            layout.label(text="Godot project not found. Open the level from Godot first.", icon="ERROR")
+
+        box = layout.box()
+        box.label(text="Bound objects", icon="CONSTRAINT")
+        objects = cutscene.context_nodes()
+        for obj in cutscene.bindings(collection):
+            path = cutscene.binding_path(obj, objects)
+            missing = has_context and path not in objects
+            row = box.row(align=True)
+            row.alert = missing
+            row.operator(BB_OT_select_model.bl_idname,
+                         text="%s → %s" % (obj.name, path), icon="ERROR" if missing else "LINKED",
+                         emboss=obj == context.active_object).name = obj.name
+        box.operator(BB_OT_animate.bl_idname, icon="KEY_HLT")
+        row = box.row(align=True)
+        row.operator(BB_OT_bind_cutscene.bl_idname, icon="LINKED")
+        row.operator(BB_OT_unbind_cutscene.bl_idname, icon="UNLINKED")
+
+
+    def _draw_open_error(self, context: bpy.types.Context, title: str) -> None:
+        error = self.layout.box()
+        error.alert = True
+        error.label(text=title, icon="ERROR")
+        # Labels don't wrap; roughly the characters that fit the sidebar.
+        width = max(20, int(context.region.width / (8 * context.preferences.system.ui_scale)))
+        for line in textwrap.wrap(_OPEN_ERROR["message"], width):
+            error.label(text=line)
 
 
 def _draw_limit(layout: bpy.types.UILayout, collection: bpy.types.Collection) -> None:
@@ -1015,7 +1417,7 @@ class BB_PT_detail(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
-        return context.scene.get(bridge.S_MANIFEST) is not None and bridge.edit_session() is None
+        return context.scene.get(bridge.S_SCENE) is not None and bridge.edit_session() is None
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
@@ -1024,7 +1426,7 @@ class BB_PT_detail(bpy.types.Panel):
             layout.label(text="Select an object.")
             return
         kind, rows = bridge.describe(obj)
-        if kind == "model":
+        if kind in ("model", "part"):
             layout.label(text=obj.name, icon="OBJECT_DATA")
             actions = layout.row(align=True)
             if obj.get(bridge.P_TIER) == "library":
@@ -1040,6 +1442,15 @@ class BB_PT_detail(bpy.types.Panel):
                 note.label(text="Others on the team don't have it.")
             if choice:
                 layout.operator(BB_OT_clear_source.bl_idname, icon="X").name = obj.name
+            if kind == "part":
+                unit = bridge.unit_of(context.scene, obj)
+                unit_path = str(unit[bridge.P_PATH]) if unit is not None else str(obj[bridge.P_UNIT])
+                layout.label(text="Moves with %s" % unit_path, icon="LOCKED")
+                if unit is not None:
+                    layout.operator(BB_OT_select_model.bl_idname, text="Select unit", icon="RESTRICT_SELECT_OFF").name = unit.name
+        elif kind == "unit":
+            layout.label(text=obj.name, icon="EMPTY_DATA")
+            layout.label(text="Moves as a whole; Godot adds and removes it")
         elif kind == "godot":
             layout.label(text="%s (from Godot)" % obj.name, icon="LOCKED")
             layout.label(text="For reference only, changes aren't sent.")
@@ -1057,6 +1468,10 @@ _CLASSES = (
     BB_OT_open_from_godot,
     BB_OT_export_manifest,
     BB_OT_rebuild,
+    BB_OT_new_cutscene,
+    BB_OT_animate,
+    BB_OT_bind_cutscene,
+    BB_OT_unbind_cutscene,
     BB_OT_promote_source,
     BB_OT_edit_source,
     BB_OT_choose_source,
@@ -1103,6 +1518,9 @@ def register() -> None:
 
 
 def unregister() -> None:
+    _cancel_reload()
+    if bpy.app.timers.is_registered(_poll_reload):
+        bpy.app.timers.unregister(_poll_reload)
     for keymap, item in _KEYMAPS:
         keymap.keymap_items.remove(item)
     _KEYMAPS.clear()

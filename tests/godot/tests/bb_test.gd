@@ -61,18 +61,11 @@ func scene(name: String) -> Node:
 	return root
 
 
-## Marks art instances like the editor does on the first "Open in Blender", only
-## with readable ids so tests can find them.
+## Auto-marks the same nodes as the editor, with readable ids for the tests.
 func mark_props(root: Node) -> Array[Node]:
-	var marked: Array[Node] = []
-	var stack: Array[Node] = [root]
-	while not stack.is_empty():
-		var node: Node = stack.pop_back()
-		for child: Node in node.get_children():
-			stack.push_back(child)
-		if node != root and BBOwnership.is_auto_markable(node, root):
-			node.set_meta(BBOwnership.META_ID, "id_" + str(node.name).to_snake_case())
-			marked.append(node)
+	var marked: Array[Node] = BBOwnership.auto_mark_candidates(root)
+	for node: Node in marked:
+		node.set_meta(BBOwnership.META_ID, "id_" + str(node.name).to_snake_case())
 	return marked
 
 

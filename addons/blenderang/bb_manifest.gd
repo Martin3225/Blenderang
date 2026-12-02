@@ -9,7 +9,7 @@ extends RefCounted
 ## goes to Blender as a locked reference (proxy), so you can see where the
 ## player, the terrain or hand-assembled objects are.
 
-const FORMAT_VERSION: int = 1
+const FORMAT_VERSION: int = 2
 const PIPELINE_DIR: String = "res://.pipeline"
 
 ## The manifest's coordinate system is Godot's: Y up, -Z forward, right-handed.
@@ -17,31 +17,26 @@ const PIPELINE_DIR: String = "res://.pipeline"
 const COORD_SYSTEM: String = "godot_y_up"
 
 
-class Walk extends RefCounted:
-	var nodes: Array = []
-	var duplicates: Array[Node] = []
-
-
 static func export_scene(root: Node) -> Dictionary:
-	var walk: Walk = Walk.new()
+	var nodes: Array[Dictionary] = []
 	# The models folder may have changed since the last export (git pull).
 	BBPaths.forget_models_index()
-	BBOwnership.collect_ids(root, walk.duplicates)
-	_walk_children(root, root, walk)
+	_walk_children(root, root, nodes)
 	return {
 		"format": FORMAT_VERSION,
 		"coord_system": COORD_SYSTEM,
 		"scene": root.scene_file_path,
 		"root_name": root.name,
-		"nodes": walk.nodes,
+		"nodes": nodes,
 	}
 
 
+static func scene_key(scene_path: String) -> String:
+	return scene_path.get_file().get_basename() + "-" + scene_path.md5_text().substr(0, 8)
+
+
 static func manifest_path(root: Node) -> String:
-	var base: String = root.scene_file_path.get_file().get_basename()
-	if base.is_empty():
-		base = str(root.name).to_snake_case()
-	return "%s/%s.json" % [PIPELINE_DIR, base]
+	return "%s/%s.json" % [PIPELINE_DIR, scene_key(root.scene_file_path)]
 
 
 static func baseline_path(root: Node) -> String:
@@ -59,8 +54,10 @@ static func write(root: Node) -> String:
 	_ensure_gdignore()
 	var manifest: Dictionary = export_scene(root)
 	var path: String = manifest_path(root)
-	var context: String = BBContext.write(root, manifest, path)
-	if not context.is_empty():
+	if BBContext.write(root, manifest, path) != OK:
+		return ""
+	var context: String = BBContext.path_for(path)
+	if FileAccess.file_exists(context):
 		manifest["context_glb"] = context.trim_prefix("res://")
 	var payload: String = JSON.stringify(manifest, "\t")
 	if not store(path, payload) or not store(baseline_path(root), payload):
@@ -69,13 +66,20 @@ static func write(root: Node) -> String:
 
 
 static func store(path: String, payload: String) -> bool:
-	var file: FileAccess = FileAccess.open(path, FileAccess.WRITE)
+	var absolute: String = ProjectSettings.globalize_path(path)
+	var temporary: String = "%s.%s.tmp" % [absolute, BBOwnership.generate_id()]
+	var file: FileAccess = FileAccess.open(temporary, FileAccess.WRITE)
 	if file == null:
 		push_error("Blenderang: cannot write %s (%d)" % [path, FileAccess.get_open_error()])
 		return false
-	file.store_string(payload)
+	var stored: bool = file.store_string(payload)
 	file.close()
-	return true
+	var error: Error = DirAccess.rename_absolute(temporary, absolute) if stored else ERR_FILE_CANT_WRITE
+	if error == OK:
+		return true
+	DirAccess.remove_absolute(temporary)
+	push_error("Blenderang: cannot publish %s (%s)." % [path, error_string(error)])
+	return false
 
 
 static func _ensure_gdignore() -> void:
@@ -87,40 +91,43 @@ static func _ensure_gdignore() -> void:
 		file.close()
 
 
-static func _walk_children(node: Node, root: Node, walk: Walk) -> void:
+static func _walk_children(node: Node, root: Node, nodes: Array[Dictionary]) -> void:
 	for child: Node in node.get_children():
-		_visit(child, root, walk)
+		_visit(child, root, nodes)
 
 
-static func _visit(node: Node, root: Node, walk: Walk) -> void:
-	if BBOwnership.is_blender_owned(node):
-		walk.nodes.append(_prop_entry(node, root))
+static func _visit(node: Node, root: Node, nodes: Array[Dictionary]) -> void:
+	if BBOwnership.is_unit(node, root):
+		_add_unit(node as Node3D, root, nodes)
+		return
+	if BBOwnership.is_blender_owned(node, root) and BBOwnership.looks_like_prop(node):
+		nodes.append(_prop_entry(node as Node3D, root))
 		# Children added in the scene (gear on an armature, a marker on a model) are
-		# separate nodes. The inside of an instanced asset isn't; that belongs to the asset.
+		# separate nodes. The inside of an instanced asset belongs to the asset.
 		for child: Node in node.get_children():
 			if child.owner == root:
-				_visit(child, root, walk)
+				_visit(child, root, nodes)
 		return
 	if not node is Node3D:
-		_walk_children(node, root, walk)
+		_walk_children(node, root, nodes)
 		return
 	if BBOwnership.is_layout_root(node) or _is_container(node):
-		_walk_children(node, root, walk)
+		_walk_children(node, root, nodes)
 		return
-	walk.nodes.append(_proxy_entry(node as Node3D, root))
+	nodes.append(_proxy_entry(node as Node3D, root))
 	# A proxy isn't expanded further, but managed objects inside it (e.g. a building
 	# under NavigationRegion3D) must be found. The terrain too: its meshes are
 	# internal nodes without an owner and won't get into the parent's geometry.
-	if _contains_own_entries(node):
-		_walk_children(node, root, walk)
+	if _contains_own_entries(node, root):
+		_walk_children(node, root, nodes)
 
 
-static func _contains_own_entries(node: Node) -> bool:
+static func _contains_own_entries(node: Node, root: Node) -> bool:
 	var stack: Array[Node] = [node]
 	while not stack.is_empty():
 		var current: Node = stack.pop_back()
 		for child: Node in current.get_children():
-			if BBOwnership.is_blender_owned(child) or _is_terrain(child):
+			if BBOwnership.is_blender_owned(child, root) or _is_terrain(child):
 				return true
 			stack.push_back(child)
 	return false
@@ -140,30 +147,65 @@ static func _is_container(node: Node) -> bool:
 	return node.scene_file_path.is_empty()
 
 
-static func _prop_entry(node: Node, root: Node) -> Dictionary:
-	var node3d: Node3D = node as Node3D
-	var source: String = BBPaths.source_for(node.scene_file_path)
-	var entry: Dictionary = {
-		"bb_id": BBOwnership.get_id(node),
-		"owner": "blender",
-		"name": str(node.name),
-		"path": str(root.get_path_to(node)),
-		"parent": str(root.get_path_to(node.get_parent())),
-		"src": node.scene_file_path,
-		"xform": _serialize_xform(global_xform(node3d, root)),
-		"tier": BBPaths.tier_of(source),
-	}
+static func _prop_entry(node: Node3D, root: Node) -> Dictionary:
+	var entry: Dictionary = _asset_fields(node, root)
+	entry["bb_id"] = BBOwnership.get_id(node)
+	entry["owner"] = "blender"
+	entry["parent"] = str(root.get_path_to(node.get_parent()))
 	# The bounding box serves as context when editing another asset in its own
 	# .blend, so you can see what stands around it without importing anything.
-	if node3d != null:
-		entry["bounds"] = _serialize_aabb(_subtree_aabb(node3d))
+	entry["bounds"] = _serialize_aabb(_subtree_aabb(node))
+	return entry
+
+
+static func _asset_fields(node: Node3D, root: Node) -> Dictionary:
+	var source: String = BBPaths.shared_source_for(node.scene_file_path)
+	var entry: Dictionary = {
+		"name": str(node.name),
+		"path": str(root.get_path_to(node)),
+		"src": node.scene_file_path,
+		"xform": _serialize_xform(global_xform(node, root)),
+		"tier": BBPaths.tier_of(source),
+	}
 	if source.is_empty():
 		entry["src_blend_missing"] = BBPaths.expected_source_for(node.scene_file_path)
 	else:
 		entry["src_blend"] = source
-	if node3d != null and not node3d.visible:
+	if node.top_level:
+		entry["top_level"] = true
+	if not node.visible:
 		entry["visible"] = false
 	return entry
+
+
+static func _add_unit(node: Node3D, root: Node, nodes: Array[Dictionary]) -> void:
+	var entry: Dictionary = _proxy_entry(node, root)
+	entry["bb_id"] = BBOwnership.get_id(node)
+	entry["owner"] = "blender"
+	entry["kind"] = "unit"
+	entry["parent"] = str(root.get_path_to(node.get_parent()))
+	entry["src"] = node.scene_file_path
+	var parts: Array[Dictionary] = []
+	entry["parts"] = parts
+	nodes.append(entry)
+	_add_unit_children(node, root, nodes, parts)
+
+
+## Marked nodes, art parts and terrain are represented separately from unit geometry.
+static func _add_unit_children(node: Node, root: Node, nodes: Array[Dictionary], parts: Array[Dictionary]) -> void:
+	for child: Node in node.get_children():
+		if child is Node3D and _is_terrain(child):
+			nodes.append(_proxy_entry(child as Node3D, root))
+			continue
+		if BBOwnership.is_unit(child, root):
+			_add_unit(child as Node3D, root, nodes)
+			continue
+		if BBOwnership.looks_like_prop(child):
+			if BBOwnership.is_blender_owned(child, root):
+				nodes.append(_prop_entry(child as Node3D, root))
+			else:
+				parts.append(_asset_fields(child as Node3D, root))
+		_add_unit_children(child, root, nodes, parts)
 
 
 static func _proxy_entry(node: Node3D, root: Node) -> Dictionary:
@@ -180,6 +222,11 @@ static func _proxy_entry(node: Node3D, root: Node) -> Dictionary:
 	if _is_terrain(node):
 		entry["kind"] = "terrain"
 		entry["data_directory"] = node.get("data_directory")
+	if node is Camera3D:
+		var camera: Camera3D = node as Camera3D
+		entry["camera"] = {"fov": camera.fov, "near": camera.near, "far": camera.far}
+	if node.top_level:
+		entry["top_level"] = true
 	if not node.visible:
 		entry["visible"] = false
 	return entry

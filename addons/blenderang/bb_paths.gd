@@ -42,8 +42,9 @@ const LOCAL_SETTINGS: String = "res://.pipeline/local/settings.json"
 const SETTING_MODELS_MIRROR: String = "blenderang/models/project_folder"
 const DEFAULT_MODELS_MIRROR: String = "assets"
 
-## [code].blend[/code] files in the models folder by lowercase name; built once
-## per manifest export (see [method forget_models_index]).
+enum SourceChoice {FAILED, SHARED, PERSONAL}
+
+## Cached by lowercase name until the editor filesystem, folder or manifest refreshes.
 static var _models_index: Dictionary = {}
 static var _models_index_folder: String = ""
 
@@ -61,11 +62,13 @@ static func source_for(asset_path: String) -> String:
 	var personal: String = read_local(asset_path)
 	if not personal.is_empty() and FileAccess.file_exists(personal):
 		return personal
-	return _shared_source_for(asset_path)
+	return shared_source_for(asset_path)
 
 
 ## [method source_for] without the personal choice: the source the whole team gets.
-static func _shared_source_for(asset_path: String) -> String:
+static func shared_source_for(asset_path: String) -> String:
+	if asset_path.is_empty():
+		return ""
 	var candidate: String = read_override(asset_path)
 	if candidate.is_empty():
 		candidate = expected_source_for(asset_path)
@@ -89,7 +92,7 @@ static func follow_move(old_asset: String, new_asset: String) -> void:
 		write_local(new_asset, personal)
 	var before: String = _source_before_move(old_asset, new_asset)
 	write_override(old_asset, "")
-	if before.is_empty() or _shared_source_for(new_asset) == before:
+	if before.is_empty() or shared_source_for(new_asset) == before:
 		return
 	write_override(new_asset, "" if before == expected_source_for(new_asset) else before)
 
@@ -154,22 +157,20 @@ static func to_models_path(absolute_path: String) -> String:
 	return MODELS_PREFIX + path.substr(folder.length() + 1) if inside else ""
 
 
-## Sets the chosen file as the asset's source. Inside the project or the models
-## folder → shared [code].bbsrc[/code] (and clears any personal choice); elsewhere →
-## a personal entry others won't see. Returns [code]true[/code] for a personal one.
-static func choose_source(asset_path: String, absolute_path: String) -> bool:
+## Persists the chosen source, clearing the local override only after the shared write.
+static func choose_source(asset_path: String, absolute_path: String) -> SourceChoice:
+	var shared: String
 	if is_inside_project(absolute_path):
-		var relative: String = ProjectSettings.localize_path(absolute_path).trim_prefix("res://")
-		write_override(asset_path, "" if relative == expected_source_for(asset_path) else relative)
-		write_local(asset_path, "")
-		return false
-	var shared: String = to_models_path(absolute_path)
-	if not shared.is_empty():
-		write_override(asset_path, shared)
-		write_local(asset_path, "")
-		return false
-	write_local(asset_path, absolute_path)
-	return true
+		shared = ProjectSettings.localize_path(absolute_path).trim_prefix("res://")
+	else:
+		shared = to_models_path(absolute_path)
+		if shared.is_empty():
+			return SourceChoice.PERSONAL if write_local(asset_path, absolute_path) else SourceChoice.FAILED
+	if not write_override(asset_path, "" if shared == expected_source_for(asset_path) else shared):
+		return SourceChoice.FAILED
+	if not read_local(asset_path).is_empty() and not write_local(asset_path, ""):
+		return SourceChoice.FAILED
+	return SourceChoice.SHARED
 
 
 static func read_local(asset_path: String) -> String:
@@ -287,18 +288,34 @@ static func _read_json(path: String) -> Dictionary:
 
 
 static func _write_local_json(path: String, data: Dictionary) -> bool:
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(LOCAL_DIR))
-	var ignore: String = LOCAL_DIR + "/.gitignore"
-	if not FileAccess.file_exists(ignore):
-		var marker: FileAccess = FileAccess.open(ignore, FileAccess.WRITE)
-		marker.store_string("*\n")
-		marker.close()
+	if not ensure_local_dir():
+		return false
 	var file: FileAccess = FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		push_error("Blenderang: cannot write %s" % path)
 		return false
-	file.store_string(JSON.stringify(data, "\t"))
+	var stored: bool = file.store_string(JSON.stringify(data, "\t"))
 	file.close()
+	return stored
+
+
+## The personal folder [constant LOCAL_DIR], ignored by git as a whole.
+static func ensure_local_dir() -> bool:
+	var error: Error = DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(LOCAL_DIR))
+	if error != OK:
+		push_error("Blenderang: cannot create %s (%s)." % [LOCAL_DIR, error_string(error)])
+		return false
+	var ignore: String = LOCAL_DIR + "/.gitignore"
+	if not FileAccess.file_exists(ignore):
+		var marker: FileAccess = FileAccess.open(ignore, FileAccess.WRITE)
+		if marker == null:
+			push_error("Blenderang: cannot write %s." % ignore)
+			return false
+		var ignored: bool = marker.store_string("*\n")
+		marker.close()
+		if not ignored:
+			push_error("Blenderang: cannot write %s." % ignore)
+			return false
 	return true
 
 
@@ -336,9 +353,9 @@ static func write_override(asset_path: String, blend_path: String) -> bool:
 	if file == null:
 		push_error("Blenderang: cannot write %s" % marker)
 		return false
-	file.store_string(blend_path.trim_prefix("res://"))
+	var stored: bool = file.store_string(blend_path.trim_prefix("res://"))
 	file.close()
-	return true
+	return stored
 
 
 ## Where the source of truth for the asset's geometry lives.

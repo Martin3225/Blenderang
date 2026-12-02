@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/icon.png" width="128" alt="Blenderang icon">
-</p>
-
 <h1 align="center">Blenderang</h1>
 
 <p align="center">
@@ -15,9 +11,6 @@
   <img src="https://img.shields.io/badge/Blender-5.2-e87d0d?logo=blender&logoColor=white" alt="Blender 5.2">
   <img src="https://img.shields.io/badge/license-MIT%20%2B%20GPL--3.0-green" alt="License">
 </p>
-
-<!-- TODO: replace with a GIF: click "Blender" in Godot → move a crate → "Send to Godot" -->
-<p align="center"><img src="docs/demo.gif" width="720" alt="Blenderang demo"></p>
 
 ---
 
@@ -143,8 +136,10 @@ A five-minute tour: move a prop, then edit its model.
    *Transform* and *View*).
    You can also right-click the scene tab, or a `.tscn` in the FileSystem
    dock, and choose **Open in Blender**.
-3. Blender opens and builds the scene by itself. Press `N` and open the
-   **Blenderang** tab.
+3. Blender opens and builds the scene by itself. Until it's done, Godot's top
+   bar shows how far it got (*Loading the level*, *Placing models 12/40*); a
+   second click meanwhile doesn't start another Blender. Then press `N` in
+   Blender and open the **Blenderang** tab.
 4. Move, rotate or duplicate (`Shift+D`) a few models.
 5. Click **Send to Godot**.
 6. Switch back to Godot. The scene updates within a second. Don't like it?
@@ -152,14 +147,17 @@ A five-minute tour: move a prop, then edit its model.
 
 ### Edit a model
 
-1. In the Blenderang panel, find the model in the **Models** list (the search
-   box matches the name, the node path and the asset file).
+1. In the Blenderang panel, find the model in the **Models and parts** list
+   (the search box matches the name, the node path and the asset file). Models
+   inside an instanced scene or a physics body are listed there too, as parts
+   of their unit (see [What Blender may change](#what-blender-may-change)).
 2. If it says **Pick source**, the model has no `.blend` yet. Pick an existing
    one, or select the model, press `Tab` and choose **Make source**: this
    creates `model.blend` next to `model.glb` (or in the models folder, see
    below), ready for editing.
 3. Click **Edit** (or `Tab` ▸ **Edit model**). The model's `.blend` opens with
    the rest of the level around it as locked context, so you can see how it fits.
+   The view stays where it was: you look at the model from the same spot as in the scene.
 4. Change the model, then press `Ctrl+S`. The `.blend` is saved and the `.glb`
    is re-exported. Godot reimports it on its own.
 5. Click **Save and return to scene** to go back to the layout.
@@ -210,6 +208,47 @@ add or remove projects in `Preferences ▸ Add-ons ▸ Blenderang`. The `assets`
 folder is a project setting, `Project Settings ▸ Blenderang ▸ Models ▸ Project
 Folder`; leave it empty if the models folder mirrors the whole project.
 
+### Animate a cutscene (prototype)
+
+Animate in Blender, wire up events in Godot. Motion goes one way, from
+Blender into a Godot `Animation` resource; Godot keeps everything else
+(sounds, method calls, particles, AI, physics).
+
+1. Open the level in Blender from Godot and click **New cutscene…** in the
+   panel. It creates `cutscenes/<name>.blend` (in the models folder when one is
+   set) that exports to `res://cutscenes/<name>.glb`, and opens it.
+2. The level is there as locked context, rebuilt every time the file opens
+   and never saved into it. **Reload level from Godot** brings it up to date
+   after the level changed in Godot (**Load level from Godot** when this
+   computer has no manifest of the level yet). Godot has to be running.
+3. Select what should move and click **Animate**: a model, a unit, a part, or
+   a locked Godot node (camera, character, body; plain organizing `Node3D`s
+   aren't in the level and can't be picked). An object bound to that Godot
+   node appears in the cutscene, and the level's geometry follows it. A Godot
+   `Camera3D` becomes a Blender camera with the same field of view. **Bind to
+   Godot node…** binds an object you made yourself (a camera on a dolly).
+4. Animate as usual: keys, curves, constraints, NLA. `Ctrl+S` saves and
+   exports the `.glb`; the cutscene collection must be included in the view
+   layer, otherwise the export is refused (it would lose the scene's timing).
+5. Godot reimports it and writes the motion into `res://cutscenes/<name>.tres`,
+   an `Animation` you add to an `AnimationPlayer` in the level; track paths
+   follow that player's root node, so add it before the next export. Add your
+   own tracks to it in Godot: method calls, audio, particles.
+
+Every export replaces only the tracks Blenderang wrote (Godot marks them as
+*imported*). Tracks you added in Godot are never touched, so the Godot work
+doesn't have to be redone. If you animate a property the cutscene also moves
+(in any track type: transform, value or Bézier), yours wins and Godot warns
+about it. The motion is sampled once per frame, so tweak it in Blender, not in
+Godot. Blenderang only writes into a `.tres` it created for that `.glb`
+(`bb_cutscene_source` metadata); an unrelated `Animation` with the same name
+is left untouched and both sides refuse to use it.
+`Project ▸ Tools ▸ Blenderang ▸ Update cutscene animations` rewrites all of
+them by hand.
+
+Not yet: bones of characters in the level, and properties other than the
+camera's field of view.
+
 ### What is shared and what is yours
 
 Only where the repositories are on your disk is personal; everything else is
@@ -249,28 +288,51 @@ entry is removed when you return.
 
 ## How it works
 
-### What you can move
+### What Blender may change
 
-On first use, Blenderang marks the art instances in your scene (`.glb` /
-`.fbx` models) with a `bb_id` metadata entry. **Only nodes with `bb_id` are
-ever changed by Blender.** Gameplay scenes (like `Player.tscn`), anything
-under a physics body, and the insides of other instanced scenes are left
-alone.
+Godot stays in charge of the scene: it adds and removes nodes, and owns the
+gameplay and the physics. Blender edits the `.blend` sources of your models
+where they stand, and moves things. Every time you open a scene in Blender,
+Blenderang marks new nodes with a `bb_id` metadata entry. **Only nodes with
+`bb_id` are ever changed by Blender**, and there are two kinds of them:
+
+| kind | which nodes | in Blender |
+|---|---|---|
+| **model** | a `.glb` / `.fbx` instance placed in the scene itself, not under a physics body | move, rotate, scale, duplicate (`Shift+D`), delete |
+| **unit** | an instanced scene (`House.tscn`) or a physics body (`StaticBody3D`) that contains models | move, rotate, scale as a whole, with its collisions and scripts; never added or removed |
+
+The models inside a unit are its **parts**. They move only with their unit:
+selecting a part selects its unit too, so `G`, `R`, `S` and the gizmo move the
+whole unit. You edit a part's source like any other model's: select it, press
+`Tab` and choose **Edit model**, **Make source** or **Pick source**.
 
 In Blender's outliner you'll see:
 
-- **`BB_Layout`**: models you can move, rotate, scale, duplicate and delete.
-  A model that is a child of another model in Godot (gear on a character) is
-  its child in Blender too, so it moves with its parent.
-- **`BB_Locked`**: real geometry of everything else in the scene (characters,
-  buildings, terrain, lights, markers). You can select it and focus on it,
+- **`BB_Layout`**: models and units. A model or a unit that is inside another
+  one in Godot (gear on a character, a crate on a body) is its child in
+  Blender too, so it moves with it. A unit's own geometry (walls, floor) is
+  shown on the unit: clicking it selects the unit.
+- **`BB_Locked`**: real geometry of everything else in the scene (characters
+  without models, terrain, lights, markers). You can select it and focus on it,
   but not move it.
 
 Objects you add in Blender without a `bb_id` are helpers. They aren't sent to
 Godot and disappear the next time you open the scene.
 
 Mark or unmark nodes manually with
-`Project ▸ Tools ▸ Blenderang ▸ Mark selection / Unmark selection`.
+`Project ▸ Tools ▸ Blenderang ▸ Mark selection / Unmark selection`. Any `Node3D`
+can be marked; one that isn't a `.glb` / `.fbx` instance becomes a unit. An
+unmarked node stays unmarked: opening the scene again doesn't mark it back.
+A `bb_id` inside an instanced scene belongs to that scene and is ignored in the
+scenes that instance it.
+
+### Reload from Godot
+
+**Reload from Godot** in the Blender panel asks the Godot editor for a fresh
+manifest of the scene, the same as clicking **Blender** in Godot again, and
+rebuilds the scene from it. Changes you haven't sent are discarded. Godot has
+to be running with Blenderang enabled; it opens the scene if needed and saves
+it. Blender waits up to 30 seconds and says why if Godot doesn't answer.
 
 ### Where model sources live
 
@@ -363,6 +425,12 @@ go in a separate collection without an exporter, *next to* the model
 collection, not inside it. Modifiers still use them, and they don't show up
 when the model is linked into a scene.
 
+In a scene opened from Godot, a model shows only the objects its `.glb`
+contains, matched by name: a collection that exports with *Limit to: Visible
+Objects* while it also holds a hidden character shows just the exported sword.
+Until the `.glb` is exported from the source (or when none of its names match),
+the whole collection is shown.
+
 Sources from before this worked by the collection's name: if no exporter
 writes the asset, the collection named after it (`crate` for `crate.glb`) is
 used, otherwise the first one, and it gets an exporter when you edit it.
@@ -389,16 +457,23 @@ The bake is cached and only redone when the terrain or settings change.
 
 ### Files Blenderang creates
 
-Everything lives in `.pipeline/` in your project (it has a `.gdignore`):
+Everything lives in `.pipeline/` in your project (it has a `.gdignore`).
+`<key>` is the scene's file name plus a hash of its full path
+(`res://levels/main.tscn` → `main-1a2b3c4d`), so two `main.tscn` in different
+folders never share files:
 
 | file | what |
 |---|---|
-| `<scene>.json` | manifest: ids and transforms of the scene's nodes |
-| `<scene>.context.glb` | locked context geometry for Blender |
-| `<scene>.terrain.*` | terrain bake cache |
+| `<key>.json` | manifest: ids and transforms of the scene's nodes |
+| `<key>.last.json` | baseline: the layout both sides last agreed on |
+| `<key>.context.glb` | locked context geometry for Blender |
+| `<key>.terrain.*` | terrain bake cache |
+| `<key>.<request>.reload` | one *Reload from Godot* request, removed once Godot answers |
 | `local/` | your personal settings, never committed |
+| `local/launch.<id>.json` | how far Blender got opening a scene, removed once it's open |
 
-You can commit `.pipeline/` or ignore it. Everything in it can be rebuilt.
+Shared files never contain paths that exist only on your disk. You can commit
+`.pipeline/` or ignore it; everything in it can be rebuilt.
 
 ## Limitations
 
@@ -415,15 +490,18 @@ You can commit `.pipeline/` or ignore it. Everything in it can be rebuilt.
 | problem | fix |
 |---|---|
 | Clicking **Blender** does nothing | Check the Blender path in Editor Settings. |
-| Blender opens without the scene | A popup and the *Blenderang* sidebar tab say why (missing or broken manifest, extension not enabled or older than the Godot plugin). |
+| Blender opens without the scene | Godot's top bar, a popup and the *Blenderang* sidebar tab in Blender say why (missing or broken manifest, extension not enabled or older than the Godot plugin). |
 | A model shows as an empty axis | Its `.glb` failed to load. The panel lists the error in red. |
-| My edits didn't come back to Godot | Only nodes with `bb_id` are updated. Check that the node is marked. |
+| My edits didn't come back to Godot | Only nodes with `bb_id` are updated, and units only move. Check that the node is marked. |
+| A Blender change was skipped with a *conflict* warning | Godot changed the same node since the last send (moved or deleted it); Godot's version wins. Godot-only edits are never reverted by a send. |
+| A model removed in Blender is still in Godot | It has Godot-authored children (socket, script, trigger). Remove it in Godot, or move them out first. |
 
 ## Running the tests
 
 ```sh
 python tests/run_tests.py                  # everything, ~40 s
 python tests/run_tests.py --only blender   # one suite
+python tests/run_tests.py --release        # everything; a skipped check fails
 python tests/run_tests.py --regen-fixtures # regenerate test scenes
 ```
 
@@ -432,14 +510,18 @@ passed with `--godot` / `--blender`). For the Godot Windows ZIP, point
 `--godot` at the `_console.exe` executable. Run the GUI suite from an
 interactive Windows desktop session or with `Xvfb` installed on Linux.
 On Windows, the GUI suite opens and closes a Blender window.
-Tests run in an isolated copy under `tests/.work` with their own Godot and
-Blender config, so they never touch your settings or your game project.
+Tests run in an isolated copy under `tests/.work` (or `$BB_TEST_WORK`) with
+their own Godot and Blender config, so they never touch your settings or your
+game project. A plain run exits 0 with skipped suites (no Xvfb, no Terrain3D)
+and says so; only `--release` proves everything ran.
 
 ## Releasing
 
 1. Set the same version in `addons/blenderang/plugin.cfg` and
    `tools/blenderang/blender_manifest.toml`.
-2. Commit, tag and push: `git tag vX.Y.Z && git push github main vX.Y.Z`.
+2. `python tests/run_tests.py --release` must pass. CI doesn't run it (it
+   needs Godot and Blender); the tag workflow only checks versions.
+3. Commit, tag and push: `git tag vX.Y.Z && git push github main vX.Y.Z`.
 
 The [Release workflow](.github/workflows/release.yml) builds
 `blenderang-godot-X.Y.Z.zip` and `blenderang-blender-X.Y.Z.zip` and attaches

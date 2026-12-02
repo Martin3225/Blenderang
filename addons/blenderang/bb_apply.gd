@@ -4,22 +4,27 @@ extends RefCounted
 
 ## Writes a manifest edited in Blender back into the Godot scene.
 ##
-## Only transforms of nodes with [code]bb_id[/code] change, new instances
-## are added and those that disappeared in Blender are removed. Gameplay
-## nodes, Terrain3D and anything without [code]bb_id[/code] are left alone.
+## Blender may move scene-owned nodes with [code]bb_id[/code]. Only art
+## instances may be added or removed; gameplay units keep their composition.
 
 class Plan extends RefCounted:
 	var moved: Array[Dictionary] = []
 	var added: Array[Dictionary] = []
 	var removed: Array[Node] = []
+	var rescued: Dictionary = {}
+	var held: Dictionary = {}
+	var rejected: String = ""
 	var unresolved: Array[String] = []
 
 	func is_empty() -> bool:
-		return moved.is_empty() and added.is_empty() and removed.is_empty()
+		return moved.is_empty() and added.is_empty() and removed.is_empty() and rescued.is_empty()
 
-	func summary() -> String:
-		return "moved %d, added %d, removed %d, unresolved %d" % [
-			moved.size(), added.size(), removed.size(), unresolved.size(),
+	func summary(ops: Array[Dictionary]) -> String:
+		var counts: Dictionary = {"transform": 0, "reparent": 0, "add": 0, "remove": 0}
+		for op: Dictionary in ops:
+			counts[op["kind"]] += 1
+		return "moved %d, reparented %d, added %d, removed %d, unresolved %d" % [
+			counts["transform"], counts["reparent"], counts["add"], counts["remove"], unresolved.size(),
 		]
 
 
@@ -34,97 +39,198 @@ static func read_json(path: String) -> Dictionary:
 	return parsed if parsed is Dictionary else {}
 
 
-## Works out what would change in the scene. Changes nothing, so the plan
-## can be shown to the user before the scene is touched.
+static func _validate(root: Node, manifest: Dictionary) -> String:
+	var version: Variant = manifest.get("format")
+	if (not version is int and not version is float) or version != BBManifest.FORMAT_VERSION:
+		return "expected manifest format %d." % BBManifest.FORMAT_VERSION
+	var coords: Variant = manifest.get("coord_system")
+	if not coords is String or coords != BBManifest.COORD_SYSTEM:
+		return "expected manifest coordinate system %s." % BBManifest.COORD_SYSTEM
+	var scene: Variant = manifest.get("scene")
+	if not scene is String or scene != root.scene_file_path:
+		return "manifest scene %s does not match %s." % [scene, root.scene_file_path]
+	var entries: Variant = manifest.get("nodes")
+	if not entries is Array:
+		return "manifest nodes must be an array."
+	var seen: Dictionary = {}
+	for entry: Variant in entries:
+		if not entry is Dictionary:
+			return "manifest nodes must contain only objects."
+		if entry.get("owner") != "blender":
+			continue
+		var id: Variant = entry.get("bb_id")
+		if not id is String or id.strip_edges().is_empty():
+			return "each Blender-owned manifest node must have a non-empty string bb_id."
+		if seen.has(id):
+			return "duplicate Blender-owned manifest id %s." % id
+		seen[id] = true
+	return ""
+
+
+static func baseline_paths(root: Node) -> Dictionary:
+	return _paths(_baseline_index(root, read_json(BBManifest.baseline_path(root))))
+
+
+static func _paths(index: Dictionary) -> Dictionary:
+	var paths: Dictionary = {}
+	for id: String in index:
+		var path: Variant = index[id].get("path")
+		if path is String:
+			paths[id] = path
+	return paths
+
+
+static func _baseline_index(root: Node, baseline: Dictionary) -> Dictionary:
+	return _index(baseline) if _validate(root, baseline).is_empty() else {}
+
+
+## Plans Blender's edits relative to the last layout both sides received.
 static func plan(root: Node, manifest: Dictionary, baseline: Dictionary) -> Plan:
 	var result: Plan = Plan.new()
+	result.rejected = _validate(root, manifest)
+	if not result.rejected.is_empty():
+		return result
+	var before: Dictionary = _baseline_index(root, baseline)
 	var duplicates: Array[Node] = []
-	var by_id: Dictionary = BBOwnership.collect_ids(root, duplicates)
+	var by_id: Dictionary = BBOwnership.collect_ids(root, duplicates, _paths(before))
 	var incoming: Dictionary = _index(manifest)
 
 	for id: String in incoming:
 		var entry: Dictionary = incoming[id]
+		var label: String = str(entry.get("name", id))
 		if not _has_xform(entry):
-			# A broken entry must not teleport the node to the origin; still
-			# counts as present, so it isn't removed either.
-			result.unresolved.append("%s has a malformed transform" % entry.get("name", id))
+			result.unresolved.append("%s has a malformed transform" % label)
 			continue
 		var node: Node = by_id.get(id)
-		if node == null:
-			result.added.append(entry)
-			continue
 		var target: Transform3D = _deserialize(entry["xform"])
-		var node3d: Node3D = node as Node3D
-		if node3d == null:
+		var previous: Dictionary = before.get(id, {})
+		var comparable: bool = _has_xform(previous)
+		var old: Transform3D = _deserialize(previous["xform"]) if comparable else Transform3D.IDENTITY
+		if node == null:
+			if not previous.is_empty():
+				if not comparable or not old.is_equal_approx(target):
+					result.unresolved.append("%s conflict: Blender moved it but it was deleted in Godot" % label)
+			elif _can_add(entry):
+				result.added.append(entry)
+			else:
+				result.unresolved.append("%s is missing; only art instances can be added" % label)
+			continue
+		var spatial: Node3D = node as Node3D
+		if spatial == null:
 			result.unresolved.append("%s is not a Node3D" % node.name)
 			continue
-		if BBManifest.global_xform(node3d, root).is_equal_approx(target):
-			continue
-		result.moved.append({"node": node3d, "xform": target})
+		var current: Transform3D = BBManifest.global_xform(spatial, root)
+		if comparable and not current.is_equal_approx(old):
+			# Keep Godot's world transform even if a parent will move during this import.
+			result.held[spatial] = current
+			if not target.is_equal_approx(old) and not target.is_equal_approx(current):
+				result.unresolved.append("%s conflict: moved in both Godot and Blender" % label)
+		elif (not comparable or not target.is_equal_approx(old)) and not current.is_equal_approx(target):
+			result.moved.append({"node": spatial, "xform": target})
 
-	for id: String in _index(baseline):
+	var candidates: Dictionary = {}
+	for id: String in before:
 		if incoming.has(id) or not by_id.has(id):
 			continue
-		result.removed.append(by_id[id])
-
-	_rescue_children(root, result, incoming, by_id)
+		var node: Node3D = by_id[id] as Node3D
+		if not BBOwnership.looks_like_prop(node):
+			continue
+		if not _has_xform(before[id]) \
+				or not BBManifest.global_xform(node, root).is_equal_approx(_deserialize(before[id]["xform"])):
+			result.unresolved.append("%s conflict: removed in Blender but its Godot transform differs from the baseline" % node.name)
+			continue
+		candidates[node] = true
+	_plan_removals(root, result, incoming, by_id, candidates)
 	return result
 
 
-## In Blender, children stay when their parent is deleted; in Godot they would
-## disappear with it. Such children are re-added under the nearest remaining ancestor.
-static func _rescue_children(root: Node, result: Plan, incoming: Dictionary, by_id: Dictionary) -> void:
-	if result.removed.is_empty():
-		return
-	for id: String in incoming:
-		var node: Node = by_id.get(id)
-		if node == null or result.removed.has(node) or not _has_xform(incoming[id]) \
-				or not _under_removed(node.get_parent(), root, result.removed):
+static func _can_add(entry: Dictionary) -> bool:
+	return entry.get("kind") != "unit" and BBOwnership.is_art_source(str(entry.get("src", "")))
+
+
+static func _plan_removals(root: Node, result: Plan, incoming: Dictionary, by_id: Dictionary, candidates: Dictionary) -> void:
+	var rescues: Dictionary = {}
+	var removed: Dictionary = {}
+	for node: Node in candidates:
+		var kept: Dictionary = {}
+		var blocker: Node = _inspect_removal(node, root, incoming, by_id, candidates, kept)
+		if blocker != null:
+			result.unresolved.append("%s cannot be removed without deleting %s" % [node.name, root.get_path_to(blocker)])
 			continue
-		var keeper: Node = node.get_parent()
-		while keeper != root and _under_removed(keeper, root, result.removed):
-			keeper = keeper.get_parent()
-		var entry: Dictionary = (incoming[id] as Dictionary).duplicate(true)
-		entry["parent"] = str(root.get_path_to(keeper))
-		result.added.append(entry)
-		for index: int in range(result.moved.size() - 1, -1, -1):
-			if result.moved[index]["node"] == node:
-				result.moved.remove_at(index)
+		removed[node] = root.get_path_to(node).get_name_count()
+		result.removed.append(node)
+		rescues.merge(kept)
+	# Detach descendants before ancestors so undo can restore them in reverse order.
+	result.removed.sort_custom(func(a: Node, b: Node) -> bool: return removed[a] > removed[b])
+	for node: Node3D in rescues:
+		result.rescued[node] = {
+			"parent": _surviving_parent(node.get_parent(), root, removed, rescues),
+			"xform": result.held.get(node, rescues[node]),
+		}
 
 
-static func _under_removed(node: Node, root: Node, removed: Array[Node]) -> bool:
-	var current: Node = node
-	while current != null and current != root:
+## A surviving art node protects its entire subtree; an independent removal below it
+## is assessed separately. Never discard any other level-owned descendant.
+static func _inspect_removal(node: Node, root: Node, incoming: Dictionary, by_id: Dictionary,
+		candidates: Dictionary, kept: Dictionary) -> Node:
+	var stack: Array[Node] = node.get_children()
+	while not stack.is_empty():
+		var child: Node = stack.pop_back()
+		if child.owner == root and not candidates.has(child):
+			var id: String = BBOwnership.get_id(child)
+			var entry: Dictionary = incoming.get(id, {})
+			if not BBOwnership.looks_like_prop(child) or by_id.get(id) != child or not _has_xform(entry):
+				return child
+			kept[child] = _deserialize(entry["xform"])
+			continue
+		stack.append_array(child.get_children())
+	return null
+
+
+## Unowned asset internals below a deleted instance disappear with it too.
+static func _surviving_parent(parent: Node, root: Node, removed: Dictionary, rescued: Dictionary) -> Node:
+	var keeper: Node = parent
+	var current: Node = parent
+	while current != root and not rescued.has(current):
 		if removed.has(current):
-			return true
+			keeper = current.get_parent()
 		current = current.get_parent()
-	return false
+	return keeper
 
 
 ## Turns the plan into a list of concrete operations on the scene. Changes
 ## nothing; the actual write is done by [method commit].
 static func operations(root: Node, plan_data: Plan) -> Array[Dictionary]:
 	var ops: Array[Dictionary] = []
-	# New world transforms of all moved nodes. A child's local transform must be
-	# computed against the parent's NEW position: in Blender the child moved
-	# with its parent, so it would otherwise move twice.
-	var targets: Dictionary = {}
+	var targets: Dictionary = plan_data.held.duplicate()
+	var removed: Dictionary = {}
+	for node: Node in plan_data.removed:
+		removed[node] = true
 	for move: Dictionary in plan_data.moved:
 		targets[move["node"]] = move["xform"]
-	for move: Dictionary in plan_data.moved:
-		var node: Node3D = move["node"]
-		ops.append({
-			"kind": "transform",
-			"node": node,
-			"to": _to_local(node, root, move["xform"], targets),
-			"from": node.transform,
-		})
+	for node: Node3D in plan_data.rescued:
+		targets[node] = plan_data.rescued[node]["xform"]
+	for node: Node3D in plan_data.rescued:
+		var rescue: Dictionary = plan_data.rescued[node]
+		var parent: Node = rescue["parent"]
+		var world: Transform3D = rescue["xform"]
+		ops.append({"kind": "reparent", "node": node, "parent": parent,
+			"previous_parent": node.get_parent(), "index": node.get_index(), "name": node.name,
+			"to": world if node.top_level else _to_local_under(parent, root, world, targets),
+			"from": node.transform})
+	if not plan_data.moved.is_empty() or not plan_data.rescued.is_empty():
+		for node: Node3D in targets:
+			if plan_data.rescued.has(node):
+				continue
+			var local: Transform3D = _to_local(node, root, targets[node], targets)
+			if not local.is_equal_approx(node.transform):
+				ops.append({"kind": "transform", "node": node, "to": local, "from": node.transform})
 	for entry: Dictionary in plan_data.added:
-		var op: Dictionary = _build_add(root, entry, plan_data, targets)
+		var op: Dictionary = _build_add(root, entry, plan_data, targets, removed)
 		if not op.is_empty():
 			ops.append(op)
 	for node: Node in plan_data.removed:
-		ops.append({"kind": "remove", "node": node, "parent": node.get_parent(), "owner": root})
+		ops.append({"kind": "remove", "node": node, "parent": node.get_parent(), "owner": root, "index": node.get_index()})
 	return ops
 
 
@@ -134,6 +240,9 @@ func execute(ops: Array[Dictionary]) -> void:
 		match op["kind"]:
 			"transform":
 				op["node"].transform = op["to"]
+			"reparent":
+				op["node"].reparent(op["parent"], false)
+				op["node"].transform = op["to"]
 			"add":
 				op["parent"].add_child(op["node"])
 				op["node"].owner = op["owner"]
@@ -142,15 +251,27 @@ func execute(ops: Array[Dictionary]) -> void:
 
 
 func revert(ops: Array[Dictionary]) -> void:
-	for op: Dictionary in ops:
+	var reorder: Array[Dictionary] = []
+	for offset: int in range(ops.size() - 1, -1, -1):
+		var op: Dictionary = ops[offset]
 		match op["kind"]:
 			"transform":
 				op["node"].transform = op["from"]
+			"reparent":
+				op["node"].reparent(op["previous_parent"], false)
+				op["node"].name = op["name"]
+				op["node"].transform = op["from"]
+				reorder.append(op)
 			"add":
 				op["parent"].remove_child(op["node"])
 			"remove":
 				op["parent"].add_child(op["node"])
 				op["node"].owner = op["owner"]
+				reorder.append(op)
+	reorder.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a["index"] < b["index"])
+	for op: Dictionary in reorder:
+		var node: Node = op["node"]
+		node.get_parent().move_child(node, op["index"])
 
 
 ## Hooks the operations into the scene's undo history as a single action.
@@ -175,36 +296,44 @@ static func commit(root: Node, ops: Array[Dictionary], undo: EditorUndoRedoManag
 	undo.commit_action()
 
 
-static func _build_add(root: Node, entry: Dictionary, plan_data: Plan, targets: Dictionary) -> Dictionary:
+static func _build_add(root: Node, entry: Dictionary, plan_data: Plan, targets: Dictionary, removed: Dictionary) -> Dictionary:
 	var source: String = str(entry.get("src", ""))
-	var packed: PackedScene = load(source) as PackedScene
-	if packed == null:
-		plan_data.unresolved.append("cannot load %s" % source)
+	var packed: PackedScene = load(source) as PackedScene if ResourceLoader.exists(source, "PackedScene") else null
+	var node: Node = packed.instantiate() if packed != null else null
+	if not node is Node3D:
+		if node != null:
+			node.free()
+		plan_data.unresolved.append("cannot instantiate %s as a Node3D" % source)
 		return {}
 	var parent: Node = root.get_node_or_null(NodePath(str(entry.get("parent", "."))))
-	if parent == null:
+	if parent == null or (parent != root and not root.is_ancestor_of(parent)):
 		parent = root
-	var node: Node = packed.instantiate()
+	parent = _surviving_parent(parent, root, removed, plan_data.rescued)
 	node.name = str(entry.get("name", "BlenderProp"))
-	node.set_meta(BBOwnership.META_ID, str(entry.get("bb_id", "")))
-	var node3d: Node3D = node as Node3D
-	if node3d != null:
-		node3d.transform = _to_local_under(parent, root, _deserialize(entry["xform"]), targets)
+	node.set_meta(BBOwnership.META_ID, entry["bb_id"])
+	var spatial: Node3D = node as Node3D
+	spatial.top_level = entry.get("top_level", false) == true
+	var world: Transform3D = _deserialize(entry["xform"])
+	spatial.transform = world if spatial.top_level else _to_local_under(parent, root, world, targets)
 	return {"kind": "add", "node": node, "parent": parent, "owner": root}
 
 
 static func _index(manifest: Dictionary) -> Dictionary:
 	var result: Dictionary = {}
-	for entry: Variant in manifest.get("nodes", []):
-		if entry is Dictionary and entry.get("owner") == "blender":
-			result[str(entry.get("bb_id", ""))] = entry
-	result.erase("")
+	for entry: Dictionary in manifest["nodes"]:
+		if entry.get("owner") == "blender":
+			result[entry["bb_id"]] = entry
 	return result
 
 
 static func _has_xform(entry: Dictionary) -> bool:
 	var xform: Variant = entry.get("xform")
-	return xform is Array and (xform as Array).size() == 12
+	if not xform is Array or xform.size() != 12:
+		return false
+	for component: Variant in xform:
+		if (not component is float and not component is int) or not is_finite(float(component)):
+			return false
+	return true
 
 
 static func _deserialize(xform: Array) -> Transform3D:

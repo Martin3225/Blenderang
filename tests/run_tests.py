@@ -3,6 +3,7 @@
 
     python tests/run_tests.py                 # everything
     python tests/run_tests.py --only godot    # a single suite
+    python tests/run_tests.py --release       # everything, no skips allowed
     python tests/run_tests.py --regen-fixtures
 
 Suites:
@@ -11,15 +12,16 @@ Suites:
   context, writing back to the scene)
 * ``blender`` — Blender extension in the background (scene build, export, making
   sources, model editing, coordinate conversions)
-* ``editor`` — a real headless Godot editor: toolbar button, context menu,
-  automatic loading of changes from Blender
+* ``editor`` — a real headless Godot editor: clean install without Terrain3D,
+  toolbar button, context menu, automatic loading of changes from Blender
 * ``e2e``    — the whole Godot → Blender → Godot cycle through files on disk
 * ``gui``    — Blender with a window: start from Godot, panel, view framing,
   model editing. Uses the Windows desktop or Xvfb on Linux.
 
-Works only inside ``tests/.work``: fixtures are copied, the add-on is added
-from the repo, Godot gets its own config folder (it doesn't touch your
-editor settings) and Blender runs with ``--factory-startup`` (without your add-ons).
+Works only inside ``tests/.work`` (or ``$BB_TEST_WORK``, so parallel runs don't
+collide): fixtures are copied, the add-on is added from the repo, Godot gets its
+own config folder (it doesn't touch your editor settings) and Blender runs with
+``--factory-startup`` (without your add-ons).
 
 Program paths: ``--godot`` / ``$GODOT``, ``--blender`` / ``$BLENDER``,
 otherwise they're searched for on PATH and in standard locations. Terrain3D comes
@@ -30,9 +32,11 @@ a pinned version is downloaded to ``tests/.cache``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +47,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 TESTS = REPO / "tests"
-WORK = TESTS / ".work"
+WORK = Path(os.environ["BB_TEST_WORK"]).resolve() if os.environ.get("BB_TEST_WORK") else TESTS / ".work"
 CACHE = TESTS / ".cache"
 PROJECT = WORK / "project"
 OUT = WORK / "out"
@@ -278,19 +282,43 @@ def suite_blender(tools: Tools) -> list[dict]:
     return results_from(out, "blender", "blender.log")
 
 
+def _clean_install(tools: Tools) -> dict:
+    project = WORK / "clean_install"
+    shutil.copytree(REPO / "addons" / "blenderang", project / "addons" / "blenderang")
+    (project / "project.godot").write_text(
+        'config_version=5\n\n[editor_plugins]\n'
+        'enabled=PackedStringArray("res://addons/blenderang/plugin.cfg")\n',
+        encoding="utf-8",
+    )
+    result = tools.run(
+        "editor_clean_install",
+        [tools.godot, "--headless", "--path", str(project), "--import"],
+        timeout=180, env=tools.godot_env(),
+    )
+    # Godot can report script or plugin initialization errors and still exit 0.
+    errors = re.search(r"(?im)^\s*(?:SCRIPT ERROR|ERROR):|^WARNING:.*(?:plugin|addon).*disabl", result.stdout)
+    passed = result.returncode == 0 and "Initializing plugins..." in result.stdout and not errors
+    return {"suite": "editor", "name": "clean install without Terrain3D",
+            "status": "pass" if passed else "fail",
+            "message": f"see {LOGS / 'editor_clean_install.log'}" if not passed else ""}
+
+
 def suite_editor(tools: Tools) -> list[dict]:
-    results: list[dict] = []
+    results = [_clean_install(tools)]
     env = {"BB_FAKE_BLENDER": str(fake_blender()), "BB_TEST_OUT": str(OUT)}
     phases = (
-        ("open_and_watch", "basic"), ("restart", "basic"), ("context_menu", "basic"), ("reimport", "terrain"),
+        ("open_and_watch", "basic"), ("restart", "basic"), ("reload", "basic"),
+        ("context_menu", "basic"), ("reimport", "terrain"),
+        ("cutscene", "basic"),
     )
     for phase, scene in phases:
+        scene_path = f"res://fixtures/scenes/{scene}.tscn"
         if phase == "restart":
             # Simulates work in Blender while Godot wasn't running.
-            _move_in_manifest(PROJECT / ".pipeline" / "basic.json", "Crate", (9.0, 0.0, 3.0))
+            key = os.path.splitext(os.path.basename(scene_path))[0] + "-" + hashlib.md5(scene_path.encode("utf-8")).hexdigest()[:8]
+            _move_in_manifest(PROJECT / ".pipeline" / f"{key}.json", "Crate", (9.0, 0.0, 3.0))
         out = OUT / f"editor_{phase}.json"
-        tools.godot_editor(f"editor_{phase}", f"res://fixtures/scenes/{scene}.tscn",
-                           {**env, "BB_TEST_EDITOR": phase})
+        tools.godot_editor(f"editor_{phase}", scene_path, {**env, "BB_TEST_EDITOR": phase})
         results += results_from(out, "editor", f"editor_{phase}.log")
     return results
 
@@ -386,7 +414,7 @@ def regen_fixtures(tools: Tools) -> None:
 # ------------------------------------------------------------------ main
 
 
-def report(results: list[dict]) -> int:
+def report(results: list[dict], *, release: bool = False) -> int:
     width = max((len(r["name"]) for r in results), default=10)
     current = None
     for item in results:
@@ -400,7 +428,11 @@ def report(results: list[dict]) -> int:
     failed = sum(r["status"] == "fail" for r in results)
     skipped = sum(r["status"] == "skip" for r in results)
     print(f"\n{passed} ok, {failed} failed, {skipped} skipped  (logs: {LOGS})")
-    return 1 if failed else 0
+    if skipped and release:
+        print("Release checks require zero skips.")
+    elif skipped and not failed:
+        print(f"Passed with {skipped} skipped (not a full release check).")
+    return 1 if failed or (release and skipped) else 0
 
 
 def main() -> int:
@@ -411,6 +443,7 @@ def main() -> int:
     parser.add_argument("--blender")
     parser.add_argument("--terrain3d")
     parser.add_argument("--only", choices=SUITES, action="append")
+    parser.add_argument("--release", action="store_true", help="fail if any checks are skipped")
     parser.add_argument("--regen-fixtures", action="store_true")
     args = parser.parse_args()
 
@@ -428,7 +461,7 @@ def main() -> int:
         results.append({"suite": "environment", "name": "Terrain3D", "status": "skip",
                         "message": "unavailable, terrain tests did not run"})
     (OUT / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-    return report(results)
+    return report(results, release=args.release)
 
 
 if __name__ == "__main__":

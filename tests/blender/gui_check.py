@@ -34,14 +34,14 @@ def record(name, passed, message=""):
 
 
 class BB_PT_probe(blenderang.BB_PT_panel):
-    """The same panel in the Item tab (visible in the sidebar by default), so it
-    draws without clicking the Blenderang tab. Records exceptions from draw()."""
+    """The same panel in the Item tab, which the probe selects before drawing.
+    Records exceptions from draw()."""
 
     bl_idname = "BB_PT_probe"
     bl_category = "Item"
 
     def draw(self, context):
-        mode = "edit" if bridge.file_root() else ("scene" if context.scene.get(bridge.S_MANIFEST) else "empty")
+        mode = "edit" if bridge.file_root() else ("scene" if context.scene.get(bridge.S_SCENE) else "empty")
         try:
             super().draw(context)
             drawn.append((mode, None))
@@ -83,6 +83,12 @@ def redraw() -> None:
     area.spaces.active.show_region_ui = True
     with bpy.context.temp_override(window=window, area=area):
         bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
+        # A newly opened file can default to Tool rather than Item. Blender
+        # only lets us select a category after the open sidebar has drawn.
+        region = next(r for r in area.regions if r.type == "UI")
+        if region.active_panel_category != BB_PT_probe.bl_category:
+            region.active_panel_category = BB_PT_probe.bl_category
+            bpy.ops.wm.redraw_timer(type="DRAW_WIN_SWAP", iterations=2)
 
 
 def panel_drew(mode: str) -> tuple[bool, str]:
@@ -98,7 +104,7 @@ def panel_drew(mode: str) -> tuple[bool, str]:
 def step_scene_opened():
     scene = bpy.context.scene
     record("Godot's startup Python builds the scene in the window",
-           scene.get(bridge.S_MANIFEST, "").endswith("basic.json") and scene.name == "basic", scene.name)
+           scene.get(bridge.S_SCENE) == "res://fixtures/scenes/basic.tscn" and scene.name == "basic", scene.name)
     ok, message = panel_drew("scene")
     record("scene panel draws without errors", ok, message)
     scene.bb_model_filter = "rotated"
@@ -110,7 +116,7 @@ def step_scene_opened():
     ok, message = panel_drew("scene")
     record("panel with no search results draws", ok, message)
     scene.bb_model_filter = ""
-    for name in ("Crate", "Building"):
+    for name in ("Crate", "Building", "Keg"):
         bpy.context.view_layer.objects.active = bpy.data.objects[name]
         drawn.clear()
         ok, message = panel_drew("detail")
@@ -119,7 +125,7 @@ def step_scene_opened():
     window, area = view3d()
     space = area.spaces.active
     record("view reaches the terrain (clip_end)", space.clip_end >= 20000, str(space.clip_end))
-    models = [o.matrix_world.translation for o in bridge.scene_models(scene)]
+    models = [o.matrix_world.translation for o in bridge.scene_assets(scene)]
     center = sum(models, models[0] * 0) / len(models)
     distance = (space.region_3d.view_location - center).length
     record("view is framed on the models", distance < 10, "view centre %.1f m from the models" % distance)
@@ -132,6 +138,12 @@ def step_promote_and_edit():
     record("Tab on a model opens Blenderang's menu",
            keymap is not None and any(i.idname == "bb.model_pie" and i.type == "TAB" for i in keymap.keymap_items))
     bpy.context.view_layer.objects.active = bpy.data.objects["Tower"]
+    # An arbitrary view; the source must show the surroundings from the same spot.
+    region_3d = area.spaces.active.region_3d
+    region_3d.view_location = (3.0, -7.0, 1.5)
+    region_3d.view_rotation = (0.8, 0.3, 0.2, 0.47)
+    region_3d.view_distance = 25.0
+    seen["Building"] = region_3d.view_matrix @ bpy.data.objects["Building"].matrix_world.translation
     with bpy.context.temp_override(window=window, area=area):
         record("the model menu opens", bpy.ops.bb.model_pie() == {"FINISHED"})
         record("make source", bpy.ops.bb.promote_source(name="Tower") == {"FINISHED"})
@@ -139,9 +151,19 @@ def step_promote_and_edit():
     return 1.0
 
 
+seen = {}   # view-space positions in the scene before Edit
+
+
 def step_in_edit():
     record("the model's source opened", bpy.data.filepath.endswith("tower.blend"), bpy.data.filepath)
-    record("context surrounds the model", bpy.data.collections.get(bridge.COLL_CONTEXT) is not None)
+    record("context surrounds the model", bridge.context_collection() is not None)
+    _, area = view3d()
+    region_3d = area.spaces.active.region_3d
+    building = region_3d.view_matrix @ bpy.data.objects["Building"].matrix_world.translation
+    record("the source is seen from the same spot as the scene",
+           (building - seen["Building"]).length < 1e-3, "%s != %s" % (tuple(building), tuple(seen["Building"])))
+    record("the view's orbit distance is kept", abs(region_3d.view_distance - 25.0) < 1e-3,
+           str(region_3d.view_distance))
     ok, message = panel_drew("edit")
     record("edit panel draws without errors", ok, message)
     session = bridge.edit_session()
